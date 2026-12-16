@@ -144,19 +144,25 @@ class HotStorage:
         )
 
     def _retry_read(self, fn: Callable[[Any], _TResult]) -> _TResult:
-        """Run `fn(self._table)`, re-opening the table once on a Lance IO miss.
+        """Run `fn(self._table)`, re-opening the table once on a Lance/S3 IO miss.
 
-        Compact-on-demand (`compact()`) replaces the fragment set a long-lived
-        handle points at. A handle opened before the compaction then fails its
-        next read with a Lance "Not found" IO error even though the dataset's
-        head is perfectly readable -- exactly what happens when a per-tenant
-        memory outlives a `settle_memory` call. Re-opening onto the head and
-        retrying once turns that transient into a successful read.
+        Compact-on-demand (`compact()`) and physical erasure (`purge_versions()`)
+        replace and delete fragment files that other long-lived handles on a
+        shared table still point at. Local LanceDB reports `"Not found"`, while
+        S3-compatible object stores report `"not found"` / `"404 Not Found"` /
+        `"NoSuchKey"`. Re-opening onto the latest head and retrying once turns
+        that transient into a successful operation.
         """
         try:
             return fn(self._table)
-        except Exception as exc:  # noqa: BLE001 - probing for one specific miss
-            if "Not found" not in str(exc):
+        except Exception as exc:  # noqa: BLE001 - probing for pruned fragment/manifest
+            msg = str(exc).lower()
+            if (
+                "not found" not in msg
+                and "nosuchkey" not in msg
+                and "no such file" not in msg
+                and "404" not in msg
+            ):
                 raise
             self._table = self._db.open_table(TABLE_NAME)
             return fn(self._table)
@@ -257,19 +263,22 @@ class HotStorage:
         return [self._row_to_record(r) for r in results]
 
     def update_weight(self, record_id: str, new_weight: float) -> None:
-        results = (
-            self._table.search()
-            .where(f"{self._scope_filter} AND id = {_sql_str(record_id)}")
-            .limit(1)
-            .to_list()
-        )
-        if not results:
-            return
-        row = results[0]
-        row["weight"] = new_weight
-        row.pop("_distance", None)
-        self.delete(record_id)
-        self._table.add([row])
+        def work(t: Any) -> None:
+            results = (
+                t.search()
+                .where(f"{self._scope_filter} AND id = {_sql_str(record_id)}")
+                .limit(1)
+                .to_list()
+            )
+            if not results:
+                return
+            row = results[0]
+            row["weight"] = new_weight
+            row.pop("_distance", None)
+            t.delete(f"{self._scope_filter} AND id = {_sql_str(record_id)}")
+            t.add([row])
+
+        self._retry_read(work)
 
     def apply_weight_updates(
         self, updates: list[tuple[str, float]], decay_turn: int | None = None
@@ -304,48 +313,55 @@ class HotStorage:
 
         weights = dict(updates)  # last write wins, as in the sequential loop
         quoted = ", ".join(_sql_str(record_id) for record_id in weights)
-        rows = (
-            self._table.search()
-            .where(f"{self._scope_filter} AND id IN ({quoted})")
-            .limit(10000)
-            .to_list()
-        )
-        if not rows:
-            return
 
-        for row in rows:
-            row.pop("_distance", None)
-            row["weight"] = weights[row["id"]]
-            if decay_turn is not None:
-                row["last_reinforced_turn"] = decay_turn
+        def work(t: Any) -> None:
+            rows = (
+                t.search()
+                .where(f"{self._scope_filter} AND id IN ({quoted})")
+                .limit(10000)
+                .to_list()
+            )
+            if not rows:
+                return
 
-        self._table.delete(f"{self._scope_filter} AND id IN ({quoted})")
-        self._table.add(rows)
+            for row in rows:
+                row.pop("_distance", None)
+                row["weight"] = weights[row["id"]]
+                if decay_turn is not None:
+                    row["last_reinforced_turn"] = decay_turn
+
+            t.delete(f"{self._scope_filter} AND id IN ({quoted})")
+            t.add(rows)
+
+        self._retry_read(work)
 
     def delete_many(self, record_ids: list[str]) -> None:
         """Delete several records in one predicate instead of one call each."""
         if not record_ids:
             return
         quoted = ", ".join(_sql_str(record_id) for record_id in set(record_ids))
-        self._table.delete(f"{self._scope_filter} AND id IN ({quoted})")
+        self._retry_read(lambda t: t.delete(f"{self._scope_filter} AND id IN ({quoted})"))
 
     def update_reinforcement(self, record_id: str, new_k: int, turn: int) -> None:
         """One LTP writeback. See apply_reinforcements for the clock guard."""
-        results = (
-            self._table.search()
-            .where(f"{self._scope_filter} AND id = {_sql_str(record_id)}")
-            .limit(1)
-            .to_list()
-        )
-        if not results:
-            return
-        row = results[0]
-        row["weight"] = 1.0
-        row["consolidation_index"] = new_k
-        row["last_reinforced_turn"] = max(turn, row["last_reinforced_turn"])
-        row.pop("_distance", None)
-        self.delete(record_id)
-        self._table.add([row])
+        def work(t: Any) -> None:
+            results = (
+                t.search()
+                .where(f"{self._scope_filter} AND id = {_sql_str(record_id)}")
+                .limit(1)
+                .to_list()
+            )
+            if not results:
+                return
+            row = results[0]
+            row["weight"] = 1.0
+            row["consolidation_index"] = new_k
+            row["last_reinforced_turn"] = max(turn, row["last_reinforced_turn"])
+            row.pop("_distance", None)
+            t.delete(f"{self._scope_filter} AND id = {_sql_str(record_id)}")
+            t.add([row])
+
+        self._retry_read(work)
 
     def apply_reinforcements(
         self, updates: list[tuple[str, int]], turn: int
@@ -372,23 +388,27 @@ class HotStorage:
 
         new_ks = dict(updates)  # last write wins, as in the sequential loop
         quoted = ", ".join(_sql_str(record_id) for record_id in new_ks)
-        rows = (
-            self._table.search()
-            .where(f"{self._scope_filter} AND id IN ({quoted})")
-            .limit(10000)
-            .to_list()
-        )
-        if not rows:
-            return
 
-        for row in rows:
-            row.pop("_distance", None)
-            row["weight"] = 1.0
-            row["consolidation_index"] = new_ks[row["id"]]
-            row["last_reinforced_turn"] = max(turn, row["last_reinforced_turn"])
+        def work(t: Any) -> None:
+            rows = (
+                t.search()
+                .where(f"{self._scope_filter} AND id IN ({quoted})")
+                .limit(10000)
+                .to_list()
+            )
+            if not rows:
+                return
 
-        self._table.delete(f"{self._scope_filter} AND id IN ({quoted})")
-        self._table.add(rows)
+            for row in rows:
+                row.pop("_distance", None)
+                row["weight"] = 1.0
+                row["consolidation_index"] = new_ks[row["id"]]
+                row["last_reinforced_turn"] = max(turn, row["last_reinforced_turn"])
+
+            t.delete(f"{self._scope_filter} AND id IN ({quoted})")
+            t.add(rows)
+
+        self._retry_read(work)
 
     def apply_relation_updates(
         self, updates: list[tuple[str, list[str]]]
@@ -405,21 +425,25 @@ class HotStorage:
 
         new_links = dict(updates)  # last write wins
         quoted = ", ".join(_sql_str(record_id) for record_id in new_links)
-        rows = (
-            self._table.search()
-            .where(f"{self._scope_filter} AND id IN ({quoted})")
-            .limit(10000)
-            .to_list()
-        )
-        if not rows:
-            return
 
-        for row in rows:
-            row.pop("_distance", None)
-            row["related_entities"] = list(new_links[row["id"]])
+        def work(t: Any) -> None:
+            rows = (
+                t.search()
+                .where(f"{self._scope_filter} AND id IN ({quoted})")
+                .limit(10000)
+                .to_list()
+            )
+            if not rows:
+                return
 
-        self._table.delete(f"{self._scope_filter} AND id IN ({quoted})")
-        self._table.add(rows)
+            for row in rows:
+                row.pop("_distance", None)
+                row["related_entities"] = list(new_links[row["id"]])
+
+            t.delete(f"{self._scope_filter} AND id IN ({quoted})")
+            t.add(rows)
+
+        self._retry_read(work)
 
     def set_invalid_at_many(self, updates: list[tuple[str, int]]) -> None:
         """Mark records as temporally invalidated in a single batch operation."""
@@ -581,13 +605,15 @@ class HotStorage:
             )
         )
         if count:
-            self._table.delete(self._scope_filter)
+            self._retry_read(lambda t: t.delete(self._scope_filter))
         if purge_versions:
             self.purge_versions()
         return count
 
     def delete(self, record_id: str) -> None:
-        self._table.delete(f"{self._scope_filter} AND id = {_sql_str(record_id)}")
+        self._retry_read(
+            lambda t: t.delete(f"{self._scope_filter} AND id = {_sql_str(record_id)}")
+        )
 
     def get_all_mutable(self) -> list[MemoryRecord]:
         results = self._retry_read(
@@ -633,12 +659,14 @@ class HotStorage:
         return result
 
     def count(self) -> int:
-        results = self._table.search().where(self._scope_filter).to_list()
+        results = self._retry_read(
+            lambda t: t.search().where(self._scope_filter).to_list()
+        )
         return len(results)
 
     def clear(self) -> None:
         """Remove all records scoped to this agent + conversation."""
-        self._table.delete(self._scope_filter)
+        self._retry_read(lambda t: t.delete(self._scope_filter))
 
     def get_record(self, record_id: str) -> Optional[MemoryRecord]:
         results = self._retry_read(

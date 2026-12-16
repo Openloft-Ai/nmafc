@@ -401,3 +401,90 @@ def test_agreement_round_trips_through_storage(hot: HotStorage):
     got = hot.get_record(record.id)
     assert got is not None
     assert got.agreement == "2/3"
+
+
+class TestStaleHandleRetry:
+    """S3 and local LanceDB stale-handle recovery after another tenant compacts/purges."""
+
+    @pytest.mark.parametrize(
+        "error_msg",
+        [
+            (
+                "lance error: LanceError(IO): Object at location "
+                "nmafc/memory_vectors.lance/data/abc.lance not found: "
+                "404 Not Found: <Code>NoSuchKey</Code>"
+            ),
+            "LanceError(IO): Not found: /tmp/foo.lance",
+            "No such file or directory",
+        ],
+    )
+    def test_retry_read_reopens_on_s3_and_local_missing_fragment(
+        self, error_msg: str
+    ) -> None:
+        from types import SimpleNamespace
+        from typing import Any
+
+        from nmafc.storage.hot import TABLE_NAME
+
+        reopened: list[str] = []
+        fresh_table = SimpleNamespace(name="fresh")
+
+        class _FakeDB:
+            def open_table(self, name: str) -> Any:
+                reopened.append(name)
+                return fresh_table
+
+        hot_inst: Any = HotStorage.__new__(HotStorage)
+        hot_inst._db = _FakeDB()
+        hot_inst._table = SimpleNamespace(name="stale")
+
+        attempts = 0
+
+        def op(t: Any) -> str:
+            nonlocal attempts
+            attempts += 1
+            if t.name == "stale":
+                raise RuntimeError(error_msg)
+            return "ok"
+
+        assert hot_inst._retry_read(op) == "ok"
+        assert attempts == 2
+        assert reopened == [TABLE_NAME]
+        assert hot_inst._table is fresh_table
+
+    def test_shared_table_survives_other_tenant_purge_versions(self, tmp_path) -> None:
+        cfg_a = StorageConfig(
+            hot_uri=str(Path(tmp_path) / "shared_lance"),
+            embedding_dim=EMBED_DIM,
+            agent_id="tenant_a",
+            conversation_id="conv",
+        )
+        cfg_b = StorageConfig(
+            hot_uri=str(Path(tmp_path) / "shared_lance"),
+            embedding_dim=EMBED_DIM,
+            agent_id="tenant_b",
+            conversation_id="conv",
+        )
+        hot_a = HotStorage(cfg_a)
+        hot_b = HotStorage(cfg_b)
+
+        rec_a = make_record(entity="alpha", fact="Alpha stays intact")
+        hot_a.upsert(rec_a, make_embedding(0.2))
+        assert hot_a.count() == 1
+
+        # Tenant B writes multiple fragments and runs physical hard erasure.
+        rec_b1 = make_record(entity="beta", fact="Beta one")
+        rec_b2 = make_record(entity="beta", fact="Beta two")
+        hot_b.upsert(rec_b1, make_embedding(0.5))
+        hot_b.upsert(rec_b2, make_embedding(0.6))
+        hot_b.erase_entity("beta", purge_versions=True)
+
+        # Tenant A's cached handle must continue reading, counting, and mutating cleanly.
+        assert hot_a.count() == 1
+        assert len(hot_a.search(make_embedding(0.2), top_k=5)) == 1
+        hot_a.apply_reinforcements([(rec_a.id, 2)], turn=5)
+        hot_a.apply_weight_updates([(rec_a.id, 0.85)], decay_turn=6)
+        updated = hot_a.get_record(rec_a.id)
+        assert updated is not None
+        assert updated.consolidation_index == 2
+        assert updated.weight == pytest.approx(0.85)

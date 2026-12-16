@@ -12,6 +12,21 @@ from the git history so the release trail is continuous.
 
 _Nothing yet._
 
+## [0.4.1] — 2026-12-16
+
+### Fixed
+
+- **S3/object-store stale LanceDB handle recovery (`HotStorage._retry_read`):**
+  Made missing-fragment detection case-insensitive and S3-aware (`"not found"`,
+  `"nosuchkey"`, `"no such file"`, `"404"`) and routed all remaining mutating
+  and count methods (`update_weight`, `apply_weight_updates`, `delete`,
+  `delete_many`, `update_reinforcement`, `apply_reinforcements`,
+  `apply_relation_updates`, `erase_conversation`, `count`, `clear`) through
+  `_retry_read`. Previously, when one tenant ran `purge_versions()` on a shared
+  S3-backed LanceDB table (e.g. AWS S3 or SeaweedFS), other cached tenant
+  handles hit `RuntimeError: ... 404 Not Found / NoSuchKey` without reopening
+  onto the compacted table head.
+
 ## [0.4.0] — 2026-12-16
 
 ### Added
