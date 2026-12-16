@@ -27,6 +27,7 @@ EXPECTED_EXPORTS = {
     "NMafcConfig",
     "RecallResult",
     "RememberResult",
+    "EraseResult",
     "NmafcError",
     "MissingAPIKeyError",
     "MissingExtraError",
@@ -36,22 +37,22 @@ EXPECTED_EXPORTS = {
 }
 
 
-def test_all_matches_expected_exports():
+def test_all_matches_expected_exports() -> None:
     assert set(nmafc.__all__) == EXPECTED_EXPORTS
 
 
-def test_every_export_resolves():
+def test_every_export_resolves() -> None:
     for name in nmafc.__all__:
         assert getattr(nmafc, name, None) is not None, f"nmafc.{name} is missing"
 
 
-def test_exceptions_derive_from_nmafc_error():
+def test_exceptions_derive_from_nmafc_error() -> None:
     for exc in (MissingAPIKeyError, MissingExtraError,
                 ProviderNotConfiguredError, StorageError):
         assert issubclass(exc, NmafcError)
 
 
-def test_version_matches_pyproject():
+def test_version_matches_pyproject() -> None:
     """Single source of truth: pyproject.toml version. A mismatch means a
     release forgot to bump `nmafc.__version__` (or vice versa)."""
     import tomllib
@@ -64,7 +65,7 @@ def test_version_matches_pyproject():
     assert nmafc.__version__ == declared
 
 
-def test_import_does_not_load_optional_sdks():
+def test_import_does_not_load_optional_sdks() -> None:
     """`import nmafc` must stay cheap: no provider SDKs, no web stack.
 
     Runs in a subprocess so the check is independent of whatever the test
@@ -86,7 +87,7 @@ def test_import_does_not_load_optional_sdks():
 
 def test_missing_key_error_is_importable_and_catchable(
     monkeypatch: pytest.MonkeyPatch,
-):
+) -> None:
     """A user following the docs can catch NMAFC errors by base class."""
     from nmafc.integration.factory import create_llm_provider
 

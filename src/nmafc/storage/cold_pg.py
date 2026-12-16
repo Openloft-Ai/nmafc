@@ -24,7 +24,7 @@ class PostgresColdStorage(ColdStorageBase):
         self, dsn: str, agent_id: str = "default", conversation_id: str = "default"
     ) -> None:
         try:
-            import psycopg2  # type: ignore[import-not-found]
+            import psycopg2
         except ImportError as e:
             raise MissingExtraError(
                 "psycopg2 is required for PostgreSQL cold storage: "
@@ -69,7 +69,32 @@ class PostgresColdStorage(ColdStorageBase):
 
                 CREATE INDEX IF NOT EXISTS idx_mel_search_vector
                     ON memory_event_log USING GIN(search_vector);
+
+                CREATE TABLE IF NOT EXISTS turn_clock (
+                    agent_id TEXT NOT NULL DEFAULT 'default',
+                    conversation_id TEXT NOT NULL DEFAULT 'default',
+                    max_turn INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (agent_id, conversation_id)
+                );
             """)
+        self._conn.commit()
+
+    def _bump_turn_clock_cur(self, cur: Any, turn: int) -> None:
+        if turn <= 0:
+            return
+        cur.execute(
+            """INSERT INTO turn_clock (agent_id, conversation_id, max_turn)
+               VALUES (%s, %s, %s)
+               ON CONFLICT (agent_id, conversation_id)
+               DO UPDATE SET max_turn = GREATEST(turn_clock.max_turn, EXCLUDED.max_turn)""",
+            (self._agent_id, self._conversation_id, int(turn)),
+        )
+
+    def record_max_turn(self, turn: int) -> None:
+        if turn <= 0:
+            return
+        with self._conn.cursor() as cur:
+            self._bump_turn_clock_cur(cur, turn)
         self._conn.commit()
 
     def append_event(
@@ -119,6 +144,7 @@ class PostgresColdStorage(ColdStorageBase):
             if row is None:
                 raise RuntimeError("INSERT RETURNING did not return a row")
             event_id: int = row[0]
+            self._bump_turn_clock_cur(cur, turn)
         self._conn.commit()
         return event_id
 
@@ -138,6 +164,7 @@ class PostgresColdStorage(ColdStorageBase):
         are updated, so the earliest supersession wins.
         """
         count = 0
+        max_inv = 0
         with self._conn.cursor() as cur:
             for entity_name, fact_content, turn in facts:
                 cur.execute(
@@ -148,8 +175,113 @@ class PostgresColdStorage(ColdStorageBase):
                     (turn, self._agent_id, self._conversation_id, entity_name, fact_content),
                 )
                 count += cur.rowcount
+                if turn > max_inv:
+                    max_inv = turn
+            if count > 0 and max_inv > 0:
+                self._bump_turn_clock_cur(cur, max_inv)
         self._conn.commit()
         return count
+
+    def erase_entity(
+        self,
+        entity_name: str,
+        *,
+        scrub_turn_text: bool = True,
+        vacuum: bool = True,
+    ) -> tuple[int, int]:
+        target = entity_name.lower()
+        with self._conn.cursor() as cur:
+            cur.execute(
+                """SELECT COALESCE(MAX(turn), 0), COALESCE(MAX(invalid_at), 0)
+                   FROM memory_event_log
+                   WHERE agent_id = %s AND conversation_id = %s
+                     AND LOWER(entity_name) = %s""",
+                (self._agent_id, self._conversation_id, target),
+            )
+            row = cur.fetchone()
+            high_turn = max(int(row[0]), int(row[1])) if row else 0
+            if high_turn > 0:
+                self._bump_turn_clock_cur(cur, high_turn)
+            cur.execute(
+                """DELETE FROM memory_event_log
+                   WHERE agent_id = %s AND conversation_id = %s
+                     AND LOWER(entity_name) = %s""",
+                (self._agent_id, self._conversation_id, target),
+            )
+            deleted = cur.rowcount
+            cur.execute(
+                """UPDATE memory_event_log SET overrides_entity = NULL
+                   WHERE agent_id = %s AND conversation_id = %s
+                     AND LOWER(overrides_entity) = %s""",
+                (self._agent_id, self._conversation_id, target),
+            )
+        self._conn.commit()
+        return deleted, 0
+
+    def erase_facts(
+        self,
+        facts: list[tuple[str, str]],
+        *,
+        turns: list[int] | None = None,
+        scrub_turn_text: bool = True,
+        vacuum: bool = True,
+    ) -> tuple[int, int]:
+        deleted = 0
+        high_turn = max((t for t in (turns or []) if t and t > 0), default=0)
+        affected_entities: set[str] = set()
+        with self._conn.cursor() as cur:
+            for entity_name, fact_content in facts:
+                affected_entities.add(entity_name)
+                cur.execute(
+                    """SELECT COALESCE(MAX(turn), 0), COALESCE(MAX(invalid_at), 0)
+                       FROM memory_event_log
+                       WHERE agent_id = %s AND conversation_id = %s
+                         AND entity_name = %s AND fact_content = %s""",
+                    (self._agent_id, self._conversation_id, entity_name, fact_content),
+                )
+                row = cur.fetchone()
+                if row:
+                    high_turn = max(high_turn, int(row[0]), int(row[1]))
+                cur.execute(
+                    """DELETE FROM memory_event_log
+                       WHERE agent_id = %s AND conversation_id = %s
+                         AND entity_name = %s AND fact_content = %s""",
+                    (self._agent_id, self._conversation_id, entity_name, fact_content),
+                )
+                deleted += cur.rowcount
+            for entity_name in affected_entities:
+                cur.execute(
+                    """SELECT 1 FROM memory_event_log
+                       WHERE agent_id = %s AND conversation_id = %s
+                         AND LOWER(entity_name) = %s LIMIT 1""",
+                    (self._agent_id, self._conversation_id, entity_name.lower()),
+                )
+                if cur.fetchone() is None:
+                    cur.execute(
+                        """UPDATE memory_event_log SET overrides_entity = NULL
+                           WHERE agent_id = %s AND conversation_id = %s
+                             AND LOWER(overrides_entity) = %s""",
+                        (self._agent_id, self._conversation_id, entity_name.lower()),
+                    )
+            if high_turn > 0:
+                self._bump_turn_clock_cur(cur, high_turn)
+        self._conn.commit()
+        return deleted, 0
+
+    def erase_conversation(self, *, vacuum: bool = True) -> tuple[int, int]:
+        with self._conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM memory_event_log "
+                "WHERE agent_id = %s AND conversation_id = %s",
+                (self._agent_id, self._conversation_id),
+            )
+            deleted = cur.rowcount
+            cur.execute(
+                "DELETE FROM turn_clock WHERE agent_id = %s AND conversation_id = %s",
+                (self._agent_id, self._conversation_id),
+            )
+        self._conn.commit()
+        return deleted, 0
 
     def get_active_events(self) -> list[dict[str, Any]]:
         with self._conn.cursor() as cur:
@@ -232,6 +364,7 @@ class PostgresColdStorage(ColdStorageBase):
             return int(row[0]) if row else 0
 
     def max_turn(self) -> int:
+        best = 0
         with self._conn.cursor() as cur:
             cur.execute(
                 "SELECT COALESCE(MAX(turn), 0), COALESCE(MAX(invalid_at), 0) "
@@ -240,7 +373,17 @@ class PostgresColdStorage(ColdStorageBase):
                 (self._agent_id, self._conversation_id),
             )
             row = cur.fetchone()
-            return max(int(row[0]), int(row[1])) if row else 0
+            if row:
+                best = max(best, int(row[0]), int(row[1]))
+            cur.execute(
+                "SELECT COALESCE(max_turn, 0) FROM turn_clock "
+                "WHERE agent_id = %s AND conversation_id = %s",
+                (self._agent_id, self._conversation_id),
+            )
+            clock_row = cur.fetchone()
+            if clock_row:
+                best = max(best, int(clock_row[0]))
+        return best
 
     def close(self) -> None:
         self._conn.close()

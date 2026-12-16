@@ -8,21 +8,25 @@ string, or `X-Agent-Id` / `X-Conversation-Id` headers, with the usual bearer key
 
 The semantics are NMAFC's, not Mem0's, and the differences are deliberate:
 "update" is override-by-invalidation (a new Hot RAM line, the old one closed
-for history), and "delete" is temporal invalidation, never destruction.
+for history), and "delete" defaults to temporal invalidation; pass
+`?hard=true` to permanently erase records across Hot RAM, Cold ROM, and the
+EventLog and purge on-disk storage.
 """
 
 from __future__ import annotations
 
+from typing import Any
+
 from fastapi import APIRouter, HTTPException, Query, status
 
-from nmafc.schemas.memory import MemoryStateUpdate, MemoryType
+from nmafc.schemas.memory import MemoryRecord, MemoryStateUpdate, MemoryType, RecallResult
 from nmafc.web.deps import get_memory
 from nmafc.wrapper import NeuromorphicMemory
 
 router = APIRouter(prefix="/v1/memories", tags=["rest"])
 
 
-def _record_view(record) -> dict:
+def _record_view(record: MemoryRecord) -> dict[str, Any]:
     return {
         "id": record.id,
         "entity_name": record.entity_name,
@@ -43,7 +47,7 @@ def _memory_for(**tenant: str | None) -> NeuromorphicMemory:
     return get_memory(agent, conv)
 
 
-def _hits_view(result) -> list[dict]:
+def _hits_view(result: RecallResult) -> list[dict[str, Any]]:
     return [
         {
             "id": h.id,
@@ -68,7 +72,7 @@ def list_memories(
     conversation_id: str | None = None,
     user_id: str | None = None,
     limit: int = Query(100, ge=1, le=1000),
-):
+) -> dict[str, Any]:
     """List memory records for the tenant, most recent first."""
     mem = _memory_for(agent_id=agent_id, conversation_id=conversation_id, user_id=user_id)
     records = sorted(mem._hot.get_all(), key=lambda r: r.created_at_turn, reverse=True)
@@ -76,7 +80,7 @@ def list_memories(
 
 
 @router.post("", status_code=status.HTTP_200_OK)
-async def add_memories(body: dict):
+async def add_memories(body: dict[str, Any]) -> dict[str, Any]:
     """Add memories from a transcript. Body: {"messages": [...], "agent_id"?}."""
     messages = body.get("messages")
     if not messages or not isinstance(messages, list):
@@ -91,7 +95,7 @@ async def add_memories(body: dict):
 
 
 @router.post("/search", status_code=status.HTTP_200_OK)
-async def search_memories(body: dict):
+async def search_memories(body: dict[str, Any]) -> dict[str, Any]:
     """Search memories by relevance. Body: {"query": "...", "limit"?: 100}."""
     query = body.get("query")
     if not query or not isinstance(query, str):
@@ -107,7 +111,7 @@ def get_memory_record(
     agent_id: str | None = None,
     conversation_id: str | None = None,
     user_id: str | None = None,
-):
+) -> dict[str, Any]:
     """Fetch one record by id within the tenant scope."""
     mem = _memory_for(agent_id=agent_id, conversation_id=conversation_id, user_id=user_id)
     record = mem._hot.get_record(memory_id)
@@ -117,7 +121,7 @@ def get_memory_record(
 
 
 @router.patch("/{memory_id}", status_code=status.HTTP_200_OK)
-async def patch_memory(memory_id: str, body: dict):
+async def patch_memory(memory_id: str, body: dict[str, Any]) -> dict[str, Any]:
     """Replace a memory line under the same entity (override semantics).
 
     The old record is closed and a new line written; history is preserved in
@@ -161,15 +165,53 @@ async def patch_memory(memory_id: str, body: dict):
     return {"message": "Memory updated successfully.", "id": latest.id}
 
 
-@router.delete("/{memory_id}", status_code=status.HTTP_200_OK)
-async def delete_memory(
-    memory_id: str,
+@router.delete("", status_code=status.HTTP_200_OK)
+async def delete_conversation_memories(
+    hard: bool = False,
     agent_id: str | None = None,
     conversation_id: str | None = None,
     user_id: str | None = None,
-):
-    """Temporally invalidate a record. The archive history remains."""
+) -> dict[str, Any]:
+    """Permanently erase all memories for a conversation scope.
+
+    Requires `hard=true` explicitly to guard against accidental wipes.
+    """
+    if not hard:
+        raise HTTPException(
+            status_code=400,
+            detail="Bulk deletion requires query parameter 'hard=true'.",
+        )
     mem = _memory_for(agent_id=agent_id, conversation_id=conversation_id, user_id=user_id)
+    result = await mem.erase_conversation()
+    return {
+        "message": "Conversation permanently erased.",
+        **result.model_dump(),
+    }
+
+
+@router.delete("/{memory_id}", status_code=status.HTTP_200_OK)
+async def delete_memory(
+    memory_id: str,
+    hard: bool = False,
+    agent_id: str | None = None,
+    conversation_id: str | None = None,
+    user_id: str | None = None,
+) -> dict[str, Any]:
+    """Temporally invalidate a record, or permanently erase it when `hard=true`."""
+    mem = _memory_for(agent_id=agent_id, conversation_id=conversation_id, user_id=user_id)
+    if hard:
+        result = await mem.erase_record(memory_id)
+        if (
+            result.hot_deleted == 0
+            and result.cold_deleted == 0
+            and result.events_deleted == 0
+        ):
+            raise HTTPException(status_code=404, detail="Memory not found")
+        return {
+            "message": "Memory permanently erased.",
+            "id": memory_id,
+            **result.model_dump(),
+        }
     removed = await mem.forget_record(memory_id)
     if not removed:
         raise HTTPException(status_code=404, detail="Memory not found or already invalidated")
@@ -182,7 +224,7 @@ def memory_history(
     agent_id: str | None = None,
     conversation_id: str | None = None,
     user_id: str | None = None,
-):
+) -> dict[str, Any]:
     """All versions of a memory line: current record plus archive events."""
     mem = _memory_for(agent_id=agent_id, conversation_id=conversation_id, user_id=user_id)
     record = mem._hot.get_record(memory_id)
@@ -190,21 +232,24 @@ def memory_history(
         raise HTTPException(status_code=404, detail="Memory not found")
 
     archive = mem.get_entity_events(record.entity_name, limit=100)
+    history_items: list[dict[str, Any]] = []
+    for raw in archive:
+        ev: dict[str, Any] = raw if isinstance(raw, dict) else raw.model_dump()
+        ev_type = ev.get("type")
+        type_val = (
+            ev_type.value
+            if ev_type is not None and not isinstance(ev_type, str) and hasattr(ev_type, "value")
+            else ev_type
+        )
+        history_items.append({
+            "turn": ev.get("turn"),
+            "type": type_val,
+            "entity_name": ev.get("entity_name"),
+            "fact": ev.get("fact_content") or ev.get("facts") or ev.get("payload"),
+        })
     return {
         "memory_id": memory_id,
         "entity_name": record.entity_name,
         "current": _record_view(record),
-        "history": [
-            {
-                "turn": ev.get("turn"),
-                "type": (
-                    ev.get("type").value
-                    if isinstance(ev.get("type"), str) is False and hasattr(ev.get("type"), "value")
-                    else ev.get("type")
-                ),
-                "entity_name": ev.get("entity_name"),
-                "fact": ev.get("fact_content") or ev.get("facts") or ev.get("payload"),
-            }
-            for ev in (e if isinstance(e, dict) else e.model_dump() for e in archive)
-        ],
+        "history": history_items,
     }

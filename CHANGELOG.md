@@ -10,7 +10,36 @@ from the git history so the release trail is continuous.
 
 ## [Unreleased]
 
-_Nothing yet._
+### Added
+
+- **Physical hard erasure (`erase_entity`, `erase_record`, `erase_conversation`,
+  and `EraseResult`):** permanently deletes memories across Hot RAM (LanceDB
+  with immediate fragment compaction and version purge), Cold ROM (SQLite with
+  `PRAGMA secure_delete=ON`, FTS5 delete trigger + optimize, verbatim
+  `turn_text`/`turn_vectors` scrubbing, `VACUUM`, and
+  `PRAGMA wal_checkpoint(TRUNCATE)`; plus PostgreSQL support), and `EventLog`,
+  while scrubbing dangling `related_entities` / `overrides_entity` pointers,
+  dropping buffered deferred reinforcements, and preserving the conversation
+  turn clock monotonically via a persistent `turn_clock` table. Soft
+  `forget_entity()` and `forget_record()` remain temporal invalidation with
+  history preserved.
+- Opt-in `DecayConfig.evict_invalidated_from_hot` (default `False`): when
+  enabled, overrides and `forget_*` physically remove superseded rows from Hot
+  RAM instead of freezing their weight there while Cold ROM retains the
+  invalidated history.
+- REST hard-delete endpoints: `DELETE /v1/memories/{id}?hard=true` and
+  `DELETE /v1/memories?hard=true`.
+- MCP hard-delete support: `memory_forget(..., hard_delete=True)` and
+  `memory_erase_conversation(..., confirm=True)` (requires explicit
+  confirmation to guard against accidental wipes).
+
+### Fixed
+
+- MCP conversational tools (`memory_recall`, `memory_remember`, `memory_forget`,
+  `memory_erase_conversation`) inside `create_server()` are now registered as
+  `async def` and await the underlying async `NeuromorphicMemory` methods
+  directly, fixing a `RuntimeError: asyncio.run() cannot be called from a
+  running event loop` crash when FastMCP invokes them on its active event loop.
 
 ## [0.3.0] — 2026-12-11
 

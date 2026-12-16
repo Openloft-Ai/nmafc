@@ -31,7 +31,7 @@ from nmafc.exceptions import (
     ProviderNotConfiguredError,
     StorageError,
 )
-from nmafc.schemas.memory import RecallResult, RememberResult
+from nmafc.schemas.memory import EraseResult, RecallResult, RememberResult
 from nmafc.storage.config import NMafcConfig
 from nmafc.wrapper import NeuromorphicMemory, SyncNeuromorphicMemory
 
@@ -44,6 +44,7 @@ __all__ = [
     # Configuration
     "NMafcConfig",
     # Result types
+    "EraseResult",
     "RecallResult",
     "RememberResult",
     # Exceptions

@@ -52,7 +52,7 @@ EXAMPLES_WITH_TOP_LEVEL_IMPORTS = [
 # -----------------------------------------------------------------------
 
 
-def test_top_level_exports_match_documented_surface():
+def test_top_level_exports_match_documented_surface() -> None:
     """docs/api.md and llms.txt describe exactly these names."""
     expected = {
         "NeuromorphicMemory",
@@ -60,6 +60,7 @@ def test_top_level_exports_match_documented_surface():
         "NMafcConfig",
         "RecallResult",
         "RememberResult",
+        "EraseResult",
         "NmafcError",
         "MissingAPIKeyError",
         "MissingExtraError",
@@ -72,7 +73,7 @@ def test_top_level_exports_match_documented_surface():
         assert hasattr(nmafc, name), f"nmafc.{name} is missing"
 
 
-def test_exception_messages_name_their_fix():
+def test_exception_messages_name_their_fix() -> None:
     """Every exception can be constructed with a message naming the fix."""
     assert "OPENAI_API_KEY" in str(
         MissingAPIKeyError("set OPENAI_API_KEY")
@@ -88,7 +89,7 @@ def test_exception_messages_name_their_fix():
     ) or "path" in str(StorageError("check the path"))
 
 
-def test_all_exceptions_catchable_by_base():
+def test_all_exceptions_catchable_by_base() -> None:
     for exc in (
         MissingAPIKeyError,
         MissingExtraError,
@@ -107,7 +108,7 @@ def test_all_exceptions_catchable_by_base():
 # -----------------------------------------------------------------------
 
 
-def test_pyproject_extras():
+def test_pyproject_extras() -> None:
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
     optional = pyproject["project"]["optional-dependencies"]
     assert "fastembed" in optional
@@ -117,7 +118,7 @@ def test_pyproject_extras():
     assert "fastembed" in all_extra[0]  # folded into the `all` extra
 
 
-def test_pyproject_licence_is_apache_2():
+def test_pyproject_licence_is_apache_2() -> None:
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
     project = pyproject["project"]
     assert project["license"] == "Apache-2.0"
@@ -127,11 +128,11 @@ def test_pyproject_licence_is_apache_2():
     )
 
 
-def test_py_typed_ships():
+def test_py_typed_ships() -> None:
     assert (REPO_ROOT / "src" / "nmafc" / "py.typed").exists()
 
 
-def test_entry_point_targets_resolve():
+def test_entry_point_targets_resolve() -> None:
     """The console_scripts in pyproject point at real, importable objects."""
     targets = {
         "nmafc": "nmafc.cli:main",
@@ -144,7 +145,7 @@ def test_entry_point_targets_resolve():
         assert getattr(module_obj, attr) is not None, f"{target} missing"
 
 
-def test_cli_help_runs():
+def test_cli_help_runs() -> None:
     """The installed `nmafc` entry point exists and answers --help (no keys)."""
     result = subprocess.run(
         [sys.executable, "-m", "nmafc.cli", "--help"],
@@ -171,14 +172,18 @@ def test_cli_help_runs():
         ("together/mixtral-8x7b", "TOGETHER_API_KEY"),
     ],
 )
-def test_missing_key_names_provider_env_var(monkeypatch, route, env_var):
+def test_missing_key_names_provider_env_var(
+    monkeypatch: pytest.MonkeyPatch, route: str, env_var: str
+) -> None:
     monkeypatch.delenv(env_var, raising=False)
     with pytest.raises(MissingAPIKeyError) as excinfo:
         create_llm_provider(route)
     assert env_var in str(excinfo.value)
 
 
-def test_azure_without_endpoint_raises_naming_it(monkeypatch):
+def test_azure_without_endpoint_raises_naming_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("AZURE_OPENAI_API_KEY", "az-key")
     monkeypatch.delenv("AZURE_OPENAI_ENDPOINT", raising=False)
     with pytest.raises(ProviderNotConfiguredError) as excinfo:
@@ -191,7 +196,9 @@ def test_azure_without_endpoint_raises_naming_it(monkeypatch):
 # -----------------------------------------------------------------------
 
 
-def test_openai_missing_extra_names_nmafc_llm(monkeypatch):
+def test_openai_missing_extra_names_nmafc_llm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """openai SDK not installed -> MissingExtraError with the install line."""
     monkeypatch.setenv("OPENAI_API_KEY", "sk-dummy")
     monkeypatch.setitem(sys.modules, "openai", None)
@@ -201,7 +208,7 @@ def test_openai_missing_extra_names_nmafc_llm(monkeypatch):
     assert "nmafc[llm]" in msg or "openai" in msg
 
 
-def test_postgres_without_driver_names_nmafc_postgres():
+def test_postgres_without_driver_names_nmafc_postgres() -> None:
     """psycopg2 not installed -> MissingExtraError naming nmafc[postgres]."""
     monkeypatch = pytest.MonkeyPatch()
     monkeypatch.setitem(sys.modules, "psycopg2", None)
@@ -220,7 +227,9 @@ def test_postgres_without_driver_names_nmafc_postgres():
 # -----------------------------------------------------------------------
 
 
-def test_nmafc_data_dir_overrides_all_three_uris(monkeypatch, tmp_path):
+def test_nmafc_data_dir_overrides_all_three_uris(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setenv("NMAFC_DATA_DIR", str(tmp_path / "custom"))
     cfg = StorageConfig()
     assert cfg.hot_uri.startswith(str(tmp_path / "custom"))
@@ -228,13 +237,15 @@ def test_nmafc_data_dir_overrides_all_three_uris(monkeypatch, tmp_path):
     assert cfg.event_log_uri.startswith(str(tmp_path / "custom"))
 
 
-def test_explicit_storage_args_win_over_env(monkeypatch, tmp_path):
+def test_explicit_storage_args_win_over_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setenv("NMAFC_HOT_URI", str(tmp_path / "env-lance"))
     cfg = StorageConfig(hot_uri="/explicit/path.lance")
     assert cfg.hot_uri == "/explicit/path.lance"
 
 
-def test_storage_flags_detect_remote_backends():
+def test_storage_flags_detect_remote_backends() -> None:
     local = StorageConfig()
     assert not local.is_cloud
     assert not local.cold_is_postgres
@@ -249,12 +260,16 @@ def test_storage_flags_detect_remote_backends():
     assert pg2.cold_is_postgres
 
 
-def test_default_data_dir_respects_env(monkeypatch, tmp_path):
+def test_default_data_dir_respects_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setenv("NMAFC_DATA_DIR", str(tmp_path / "envdir"))
     assert default_data_dir() == tmp_path / "envdir"
 
 
-def test_default_data_dir_falls_back_to_platform_dir(monkeypatch):
+def test_default_data_dir_falls_back_to_platform_dir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.delenv("NMAFC_DATA_DIR", raising=False)
     d = default_data_dir()
     assert d.is_absolute()
@@ -266,7 +281,9 @@ def test_default_data_dir_falls_back_to_platform_dir(monkeypatch):
 # -----------------------------------------------------------------------
 
 
-def test_legacy_notice_silent_for_explicit_paths(tmp_path, monkeypatch):
+def test_legacy_notice_silent_for_explicit_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Explicitly configured storage must never trigger the legacy ./data
     notice — the caller chose the location."""
     from nmafc.storage.config import notice_legacy_data_dir
@@ -295,11 +312,11 @@ REQUIRED_DOCS = [
 
 
 @pytest.mark.parametrize("doc", REQUIRED_DOCS)
-def test_doc_page_exists(doc):
+def test_doc_page_exists(doc: str) -> None:
     assert (DOCS_DIR / doc).exists(), f"{doc} is missing"
 
 
-def test_llms_txt_exists_with_key_anchors():
+def test_llms_txt_exists_with_key_anchors() -> None:
     text = (REPO_ROOT / "llms.txt").read_text()
     for anchor in (
         "from_openai",
@@ -318,7 +335,7 @@ def test_llms_txt_exists_with_key_anchors():
 
 
 @pytest.mark.parametrize("example", EXAMPLES_WITH_TOP_LEVEL_IMPORTS)
-def test_example_compiles_and_imports_top_level(example):
+def test_example_compiles_and_imports_top_level(example: str) -> None:
     path = REPO_ROOT / example
     source = path.read_text()
     compile(source, str(path), "exec")
@@ -330,7 +347,7 @@ def test_example_compiles_and_imports_top_level(example):
 # -----------------------------------------------------------------------
 
 
-def test_nmafc_config_holds_provider_models():
+def test_nmafc_config_holds_provider_models() -> None:
     cfg = NMafcConfig(
         llm_provider_model="groq/llama-3.1-70b-versatile",
         embedding_provider_model="fastembed/BAAI/bge-small-en-v1.5",
@@ -339,7 +356,7 @@ def test_nmafc_config_holds_provider_models():
     assert cfg.embedding_provider_model == "fastembed/BAAI/bge-small-en-v1.5"
 
 
-def test_storage_config_storage_options_forwardable():
+def test_storage_config_storage_options_forwardable() -> None:
     cfg = StorageConfig(
         hot_uri="s3://bucket/prefix",
         storage_options={"region": "eu-central-1"},
@@ -353,7 +370,7 @@ def test_storage_config_storage_options_forwardable():
 # -----------------------------------------------------------------------
 
 
-def test_version_is_nonzero_and_matches_pyproject_redundantly():
+def test_version_is_nonzero_and_matches_pyproject_redundantly() -> None:
     """Defense in depth alongside test_public_api.test_version_matches_pyproject."""
     import tomllib
 

@@ -5,9 +5,9 @@ Desktop or Cursor install registers the server once and every agent gains two
 stores that the conversational one cannot serve:
 
   - **conversational memory** (`memory_recall` / `memory_remember` /
-    `memory_forget`) -- the same recall/remember/forget contract as the OpenAI
-    middleware, exposed as tools an agent calls when an answer depends on what
-    was said before;
+    `memory_forget` / `memory_erase_conversation`) -- the same recall/remember/
+    forget/erase contract as the Python and REST APIs, exposed as tools an agent
+    calls when an answer depends on what was said before;
   - **code memory** (`index_repo` / `find_callers` / `repo_status` /
     `symbol_context`) -- the exact symbol graph, which needs no embeddings and
     no API calls, only a parse. The index is cached per repository inside the
@@ -28,20 +28,29 @@ exists is that raw recall/remember is already enough.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from nmafc.code.index import DEFAULT_IGNORE, SymbolIndex
 from nmafc.code.notes import DEFAULT_MIN_COVERAGE, FRESH, NoteStore, render_notes
 from nmafc.code.render import pointer, render_symbols, tokens
+from nmafc.schemas.memory import EraseResult, RecallResult, RememberResult
 from nmafc.storage.config import NMafcConfig
 from nmafc.wrapper import SyncNeuromorphicMemory
 
-try:
+if TYPE_CHECKING:
     from mcp.server.fastmcp import FastMCP
+
+_FastMCP: Any
+try:
+    from mcp.server.fastmcp import FastMCP as _ImportedFastMCP
+
+    _FastMCP = _ImportedFastMCP
 except ImportError:  # pragma: no cover - extra not installed
-    FastMCP = None  # type: ignore[assignment,misc]
+    _FastMCP = None
 
 MISSING_MCP = (
     "The mcp extra is not installed. Run `pip install 'nmafc[mcp]'` to expose "
@@ -103,11 +112,16 @@ def _callers_lines(index: SymbolIndex, symbol_name: str) -> list[str]:
 
 
 # Tool bodies are plain functions taking explicit state, so they are callable
-# from tests without an event loop: the FastMCP closures below are one-line
-# wrappers, and the sync memory wrapper's asyncio.run() works wherever the MCP
-# runtime runs a sync tool. State is per-server, created in create_server().
+# from sync tests without an event loop. Inside `create_server()`, FastMCP runs
+# tool handlers directly on its active asyncio event loop, so the three
+# conversational memory tools are registered as `async def` and await
+# `mem._memory.*` directly (avoiding nested `asyncio.run()` errors and keeping
+# async HTTP clients on a single loop). State is per-server, created in
+# create_server().
 
-def index_repo_tool(indices: dict[str, SymbolIndex], repo_path: str | None = None) -> dict:
+def index_repo_tool(
+    indices: dict[str, SymbolIndex], repo_path: str | None = None
+) -> dict[str, Any]:
     """Parse a repository into the exact symbol graph. A parse, no tokens."""
     idx = _index(indices, repo_path or ".")
     return {
@@ -121,7 +135,7 @@ def find_callers_tool(
     indices: dict[str, SymbolIndex],
     symbol_name: str,
     repo_path: str | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Everything that references a symbol, as path:line pointers."""
     idx = _index(indices, repo_path or ".")
     return {
@@ -131,7 +145,9 @@ def find_callers_tool(
     }
 
 
-def repo_status_tool(indices: dict[str, SymbolIndex], repo_path: str | None = None) -> dict:
+def repo_status_tool(
+    indices: dict[str, SymbolIndex], repo_path: str | None = None
+) -> dict[str, Any]:
     """Indexed files whose bytes changed (exact staleness) plus index size."""
     idx = _index(indices, repo_path or ".")
     changed = idx.stale(ignore=DEFAULT_IGNORE)
@@ -150,7 +166,7 @@ def symbol_context_tool(
     repo_path: str | None = None,
     max_tokens: int = 1500,
     hops: int = 1,
-) -> dict:
+) -> dict[str, Any]:
     """Source of the symbols a question names, plus their neighbourhood.
 
     The named symbols come back in full, what they call and what calls them as
@@ -184,7 +200,7 @@ def note_add_tool(
     path: str,
     symbol: str = "",
     repo_path: str | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Store a finding about code as written, anchored to a file or a symbol."""
     store = _notes(stores, repo_path)
     try:
@@ -203,7 +219,7 @@ def note_recall_tool(
     max_tokens: int = 800,
     top_k: int = 8,
     min_coverage: float = DEFAULT_MIN_COVERAGE,
-) -> dict:
+) -> dict[str, Any]:
     """Notes matching a question and/or an anchor, with exact staleness.
 
     `min_coverage` is the relevance bar: a note must cover at least that share
@@ -236,29 +252,12 @@ def _fit(context: str, max_tokens: int) -> str:
     return "\n".join(kept)
 
 
-def memory_recall_tool(
-    memories: dict[tuple[str, str], SyncNeuromorphicMemory],
-    query: str,
-    agent_id: str = "default",
-    conversation_id: str = "default",
-    top_k: int | None = None,
+def _build_recall_response(
+    result: RecallResult,
     max_tokens: int | None = None,
     min_score: float | None = None,
     include_facts: bool = False,
-) -> dict:
-    """Recall memories matching a question. Read-only; nothing is written.
-
-    `context` already holds every recalled fact, so `top_hits` lists only the
-    entity and score of each unless `include_facts` is set; repeating the fact
-    text there roughly doubled the size of a reply. `max_tokens` caps the
-    context. `min_score` is a relevance floor: when the best hit scores below
-    it the reply carries an empty context and `relevant: false`, so a question
-    the store knows nothing about costs a few tokens rather than a page of
-    unrelated memories. The floor has no default because a sensible value
-    depends on the embedding model in use.
-    """
-    mem = _tenant_memory(memories, agent_id, conversation_id)
-    result = mem.recall(query, agent_id=agent_id, conversation_id=conversation_id, top_k=top_k)
+) -> dict[str, Any]:
     scores = [h.score for h in result.hits if h.score is not None]
     relevant = True
     if min_score is not None and (not scores or max(scores) < min_score):
@@ -266,9 +265,9 @@ def memory_recall_tool(
     context = result.context if relevant else ""
     if max_tokens is not None:
         context = _fit(context, max(max_tokens, 0))
-    top_hits = []
+    top_hits: list[dict[str, Any]] = []
     for h in result.hits[:10]:
-        row = {
+        row: dict[str, Any] = {
             "entity": h.entity_name,
             "score": round(h.score, 3) if h.score is not None else None,
         }
@@ -284,13 +283,75 @@ def memory_recall_tool(
     }
 
 
+def _build_remember_response(result: RememberResult) -> dict[str, Any]:
+    return {
+        "turn": result.turn,
+        "updates_ingested": result.updates_ingested,
+        "overrides_suppressed": result.overrides_suppressed,
+        "consolidated": result.consolidated,
+    }
+
+
+def _build_erase_response(entity_name: str, res: EraseResult) -> dict[str, Any]:
+    return {
+        "entity_name": entity_name,
+        "hard_deleted": True,
+        "hot_deleted": res.hot_deleted,
+        "cold_deleted": res.cold_deleted,
+        "turn_texts_deleted": res.turn_texts_deleted,
+        "events_deleted": res.events_deleted,
+        "purged_on_disk": res.purged_on_disk,
+    }
+
+
+def _build_erase_conversation_response(res: EraseResult) -> dict[str, Any]:
+    return {
+        "erased": True,
+        "agent_id": res.agent_id,
+        "conversation_id": res.conversation_id,
+        "hot_deleted": res.hot_deleted,
+        "cold_deleted": res.cold_deleted,
+        "turn_texts_deleted": res.turn_texts_deleted,
+        "events_deleted": res.events_deleted,
+        "purged_on_disk": res.purged_on_disk,
+    }
+
+
+def memory_recall_tool(
+    memories: dict[tuple[str, str], SyncNeuromorphicMemory],
+    query: str,
+    agent_id: str = "default",
+    conversation_id: str = "default",
+    top_k: int | None = None,
+    max_tokens: int | None = None,
+    min_score: float | None = None,
+    include_facts: bool = False,
+) -> dict[str, Any]:
+    """Recall memories matching a question. Read-only; nothing is written.
+
+    `context` already holds every recalled fact, so `top_hits` lists only the
+    entity and score of each unless `include_facts` is set; repeating the fact
+    text there roughly doubled the size of a reply. `max_tokens` caps the
+    context. `min_score` is a relevance floor: when the best hit scores below
+    it the reply carries an empty context and `relevant: false`, so a question
+    the store knows nothing about costs a few tokens rather than a page of
+    unrelated memories. The floor has no default because a sensible value
+    depends on the embedding model in use.
+    """
+    mem = _tenant_memory(memories, agent_id, conversation_id)
+    result = mem.recall(query, agent_id=agent_id, conversation_id=conversation_id, top_k=top_k)
+    return _build_recall_response(
+        result, max_tokens=max_tokens, min_score=min_score, include_facts=include_facts,
+    )
+
+
 def memory_remember_tool(
     memories: dict[tuple[str, str], SyncNeuromorphicMemory],
-    transcript: list[dict],
+    transcript: list[dict[str, Any]],
     agent_id: str = "default",
     conversation_id: str = "default",
     occurred_at: str | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Remember a chat transcript (list of {'role','content'} messages).
 
     `occurred_at` is when the conversation happened. It defaults to today's
@@ -302,12 +363,7 @@ def memory_remember_tool(
     result = mem.remember(
         transcript, agent_id=agent_id, conversation_id=conversation_id, occurred_at=when,
     )
-    return {
-        "turn": result.turn,
-        "updates_ingested": result.updates_ingested,
-        "overrides_suppressed": result.overrides_suppressed,
-        "consolidated": result.consolidated,
-    }
+    return _build_remember_response(result)
 
 
 def memory_forget_tool(
@@ -315,19 +371,51 @@ def memory_forget_tool(
     entity_name: str,
     agent_id: str = "default",
     conversation_id: str = "default",
-) -> dict:
-    """Temporally invalidate all active records for one entity."""
+    hard_delete: bool = False,
+) -> dict[str, Any]:
+    """Temporally invalidate all active records for one entity, or permanently
+    erase every trace of the entity across all stores when `hard_delete=True`.
+    """
     mem = _tenant_memory(memories, agent_id, conversation_id)
+    if hard_delete:
+        res = mem.erase_entity(
+            entity_name, agent_id=agent_id, conversation_id=conversation_id,
+        )
+        return _build_erase_response(entity_name, res)
     invalidated = mem.forget_entity(entity_name, agent_id=agent_id, conversation_id=conversation_id)
     return {"entity_name": entity_name, "records_invalidated": invalidated}
 
 
-def create_server() -> FastMCP:
-    """Build the MCP server with all nine tools registered."""
-    if FastMCP is None:  # pragma: no cover - extra not installed
+def memory_erase_conversation_tool(
+    memories: dict[tuple[str, str], SyncNeuromorphicMemory],
+    agent_id: str = "default",
+    conversation_id: str = "default",
+    confirm: bool = False,
+) -> dict[str, Any]:
+    """Permanently erase every memory, turn text, timestamp, and event for a
+    conversation scope across Hot RAM, Cold ROM, and the EventLog.
+
+    Requires `confirm=True` explicitly so an agent cannot wipe a conversation
+    by accident.
+    """
+    if not confirm:
+        return {
+            "erased": False,
+            "error": "Pass confirm=True to permanently erase the entire conversation.",
+            "agent_id": agent_id,
+            "conversation_id": conversation_id,
+        }
+    mem = _tenant_memory(memories, agent_id, conversation_id)
+    res = mem.erase_conversation(agent_id=agent_id, conversation_id=conversation_id)
+    return _build_erase_conversation_response(res)
+
+
+def create_server() -> FastMCP[Any]:
+    """Build the MCP server with all ten tools registered."""
+    if _FastMCP is None:  # pragma: no cover - extra not installed
         raise RuntimeError(MISSING_MCP)
 
-    mcp = FastMCP(
+    mcp: FastMCP[Any] = _FastMCP(
         "nmafc",
         instructions=(
             "Persistent memory for agents: conversational facts via recall/"
@@ -343,7 +431,7 @@ def create_server() -> FastMCP:
     notes: dict[str, NoteStore] = {}
 
     @mcp.tool()
-    def memory_recall(
+    async def memory_recall(
         query: str,
         agent_id: str = "default",
         conversation_id: str = "default",
@@ -351,46 +439,92 @@ def create_server() -> FastMCP:
         max_tokens: int | None = None,
         min_score: float | None = None,
         include_facts: bool = False,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Recall memories matching a question. Read-only; nothing is written.
 
         `max_tokens` caps the returned context. `min_score` is a relevance
         floor: below it the reply is empty with `relevant: false`. Set
         `include_facts` to repeat each fact's text in `top_hits`.
         """
-        return memory_recall_tool(
-            memories, query, agent_id, conversation_id, top_k,
-            max_tokens, min_score, include_facts,
+        mem = _tenant_memory(memories, agent_id, conversation_id)
+        result = await mem._memory.recall(
+            query, agent_id=agent_id, conversation_id=conversation_id, top_k=top_k,
+        )
+        return _build_recall_response(
+            result, max_tokens=max_tokens, min_score=min_score, include_facts=include_facts,
         )
 
     @mcp.tool()
-    def memory_remember(
-        transcript: list[dict],
+    async def memory_remember(
+        transcript: list[dict[str, Any]],
         agent_id: str = "default",
         conversation_id: str = "default",
         occurred_at: str | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Remember a chat transcript (list of {'role','content'} messages).
 
         The last user message is the turn; earlier messages are history and the
         assistant reply is extracted from alongside it. No reply is generated.
         `occurred_at` is when the conversation happened; it defaults to today.
         """
-        return memory_remember_tool(
-            memories, transcript, agent_id, conversation_id, occurred_at,
+        mem = _tenant_memory(memories, agent_id, conversation_id)
+        when = occurred_at or datetime.now(timezone.utc).date().isoformat()
+        result = await mem._memory.remember(
+            transcript, agent_id=agent_id, conversation_id=conversation_id, occurred_at=when,
         )
+        return _build_remember_response(result)
 
     @mcp.tool()
-    def memory_forget(
+    async def memory_forget(
         entity_name: str,
         agent_id: str = "default",
         conversation_id: str = "default",
-    ) -> dict:
-        """Temporally invalidate all active records for one entity."""
-        return memory_forget_tool(memories, entity_name, agent_id, conversation_id)
+        hard_delete: bool = False,
+    ) -> dict[str, Any]:
+        """Temporally invalidate all active records for one entity.
+
+        Set `hard_delete=True` to permanently erase the entity across Hot RAM,
+        Cold ROM (including verbatim source turns), and the EventLog, and purge
+        deleted bytes from disk.
+        """
+        mem = _tenant_memory(memories, agent_id, conversation_id)
+        if hard_delete:
+            res = await mem._memory.erase_entity(
+                entity_name, agent_id=agent_id, conversation_id=conversation_id,
+            )
+            return _build_erase_response(entity_name, res)
+        invalidated = await mem._memory.forget_entity(
+            entity_name, agent_id=agent_id, conversation_id=conversation_id,
+        )
+        return {"entity_name": entity_name, "records_invalidated": invalidated}
 
     @mcp.tool()
-    def index_repo(repo_path: str | None = None) -> dict:
+    async def memory_erase_conversation(
+        agent_id: str = "default",
+        conversation_id: str = "default",
+        confirm: bool = False,
+    ) -> dict[str, Any]:
+        """Permanently erase all memories, verbatim source turns, timestamps,
+        and cognitive events for one `(agent_id, conversation_id)` scope and
+        purge deleted bytes from disk.
+
+        Requires `confirm=True` explicitly to prevent accidental wipes.
+        """
+        if not confirm:
+            return {
+                "erased": False,
+                "error": "Pass confirm=True to permanently erase the entire conversation.",
+                "agent_id": agent_id,
+                "conversation_id": conversation_id,
+            }
+        mem = _tenant_memory(memories, agent_id, conversation_id)
+        res = await mem._memory.erase_conversation(
+            agent_id=agent_id, conversation_id=conversation_id,
+        )
+        return _build_erase_conversation_response(res)
+
+    @mcp.tool()
+    def index_repo(repo_path: str | None = None) -> dict[str, Any]:
         """Parse a repository into the exact symbol graph (a parse, no tokens)."""
         return index_repo_tool(indices, repo_path)
 
@@ -398,12 +532,12 @@ def create_server() -> FastMCP:
     def find_callers(
         symbol_name: str,
         repo_path: str | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Everything that references a symbol, as path:line pointers."""
         return find_callers_tool(indices, symbol_name, repo_path)
 
     @mcp.tool()
-    def repo_status(repo_path: str | None = None) -> dict:
+    def repo_status(repo_path: str | None = None) -> dict[str, Any]:
         """Indexed files whose bytes changed (exact staleness) plus index size."""
         return repo_status_tool(indices, repo_path)
 
@@ -413,7 +547,7 @@ def create_server() -> FastMCP:
         repo_path: str | None = None,
         max_tokens: int = 1500,
         hops: int = 1,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Source of the symbols a question names, plus callers and callees,
         under a hard token budget. A question naming no symbol returns nothing."""
         return symbol_context_tool(indices, query, repo_path, max_tokens, hops)
@@ -424,7 +558,7 @@ def create_server() -> FastMCP:
         path: str,
         symbol: str = "",
         repo_path: str | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Save a finding about code exactly as written, anchored to a file or
         to one symbol in it. No model call. Flagged stale if the anchor changes."""
         return note_add_tool(notes, text, path, symbol, repo_path)
@@ -438,7 +572,7 @@ def create_server() -> FastMCP:
         max_tokens: int = 800,
         top_k: int = 8,
         min_coverage: float = DEFAULT_MIN_COVERAGE,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Saved findings matching a question and/or a file or symbol, each
         marked fresh or stale by an exact hash check, under a token budget.
         Returns nothing when no note covers enough of the question."""
@@ -457,13 +591,13 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    if FastMCP is None:
+    if _FastMCP is None:
         print(MISSING_MCP, file=sys.stderr)
         sys.exit(1)
 
     server = create_server()
     if args.list_tools:
-        for tool in server._tool_manager.list_tools():  # noqa: SLF001
+        for tool in asyncio.run(server.list_tools()):
             print(tool.name)
         return
     server.run()

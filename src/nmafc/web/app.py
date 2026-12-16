@@ -6,6 +6,8 @@ import argparse
 import json
 import os
 import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -39,7 +41,7 @@ def static_ui_dir() -> Path | None:
     return checkout_out if checkout_out.is_dir() else None
 
 
-def _dispatch_static(full_path: str):
+def _dispatch_static(full_path: str) -> FileResponse:
     """Serve one file from the exported dashboard, with SPA fallback to index.
 
     The exported Next.js site also answers client-side routes. Starlette's
@@ -52,8 +54,8 @@ def _dispatch_static(full_path: str):
     root = static_ui_dir()
     if root is None:
         raise HTTPException(status_code=404, detail="Static dashboard not built")
-    if full_path:
-        raw = Path(full_path)
+    raw = Path(full_path) if full_path else None
+    if raw is not None:
         if raw.suffix and raw.suffix.lower() not in STATIC_UI_SUFFIXES:
             raise HTTPException(status_code=404, detail="Not found")
         resolved = root.joinpath(*raw.parts)
@@ -62,7 +64,7 @@ def _dispatch_static(full_path: str):
     candidates = [resolved]
     if not resolved.suffix:
         candidates.append(resolved.with_suffix(".html"))
-        if raw.parts:
+        if raw is not None and raw.parts:
             candidates.append(root.joinpath(*raw.parts) / "index.html")
     candidates.append(root / "index.html")
     root_resolved = root.resolve()
@@ -82,8 +84,11 @@ def create_app(config_path: str | None = None) -> FastAPI:
     instances are created lazily on first request for each
     (agent_id, conversation_id) pair.
     """
-    if config_path is None:
-        config_path = os.environ.get("NMAFC_CONFIG_PATH", "configs/default.toml")
+    resolved_config_path: str = (
+        config_path
+        if config_path is not None
+        else os.environ.get("NMAFC_CONFIG_PATH", "configs/default.toml")
+    )
 
     try:
         from dotenv import load_dotenv
@@ -91,10 +96,27 @@ def create_app(config_path: str | None = None) -> FastAPI:
     except ImportError:
         pass
 
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        from nmafc.storage.config import NMafcConfig
+
+        path = Path(resolved_config_path)
+        if path.exists():
+            cfg = NMafcConfig.from_env_or_toml(path)
+        else:
+            cfg = NMafcConfig.from_env_or_toml(resolved_config_path)
+
+        set_base_config(cfg)
+        try:
+            yield
+        finally:
+            shutdown_all()
+
     app = FastAPI(
         title="NMAFC Web UI",
         description="Visual memory explorer for the Neuromorphic Memory Architecture",
         version="0.1.0",
+        lifespan=lifespan,
     )
 
     app.add_middleware(
@@ -133,7 +155,9 @@ suppression, decay, and pruning.
 - GET  /v1/memories          List records for a tenant.
 - GET  /v1/memories/{id}     Fetch one record.
 - PATCH /v1/memories/{id}    Replace a memory line (override, history kept).
-- DELETE /v1/memories/{id}   Forget a record (temporal invalidation).
+- DELETE /v1/memories/{id}   Forget a record (temporal invalidation; pass
+                             ?hard=true to permanently erase and purge disk).
+- DELETE /v1/memories?hard=true  Permanently erase a conversation scope.
 - GET  /v1/memories/{id}/history  All versions of a memory line.
 
 Tenant scope: agent_id / conversation_id (or Mem0's user_id) via body, query
@@ -146,27 +170,11 @@ Interactive docs: /docs (OpenAPI).
 """
 
     @app.get("/llms.txt", include_in_schema=False)
-    async def llms_txt():
+    async def llms_txt() -> PlainTextResponse:
         return PlainTextResponse(llms_txt_block)
 
-    @app.on_event("startup")
-    async def startup():
-        from nmafc.storage.config import NMafcConfig
-
-        path = Path(config_path)
-        if path.exists():
-            cfg = NMafcConfig.from_env_or_toml(path)
-        else:
-            cfg = NMafcConfig.from_env_or_toml(config_path)
-
-        set_base_config(cfg)
-
-    @app.on_event("shutdown")
-    async def shutdown():
-        shutdown_all()
-
     @app.websocket("/ws/live")
-    async def websocket_endpoint(websocket: WebSocket):
+    async def websocket_endpoint(websocket: WebSocket) -> None:
         # Tenant scoping via optional query params on the WS URL:
         #   ws://localhost:8000/ws/live?agent_id=acme&conversation_id=conv-1
         agent_id = websocket.query_params.get("agent_id", "default")
@@ -179,9 +187,9 @@ Interactive docs: /docs (OpenAPI).
                 # Client can send a subscribe message to switch tenant mid-session
                 try:
                     msg = json.loads(raw)
-                    if msg.get("type") == "subscribe":
-                        new_agent = msg.get("agent_id", agent_id)
-                        new_conv = msg.get("conversation_id", conversation_id)
+                    if isinstance(msg, dict) and msg.get("type") == "subscribe":
+                        new_agent = str(msg.get("agent_id") or agent_id)
+                        new_conv = str(msg.get("conversation_id") or conversation_id)
                         await manager.resubscribe(websocket, new_agent, new_conv)
                         agent_id = new_agent
                         conversation_id = new_conv
@@ -192,13 +200,13 @@ Interactive docs: /docs (OpenAPI).
 
     if static_ui_dir() is not None:
         @app.get("/{full_path:path}", include_in_schema=False)
-        def serve_static(full_path: str):
+        def serve_static(full_path: str) -> FileResponse:
             return _dispatch_static(full_path)
 
     return app
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="NMAFC Web UI Server")
     parser.add_argument(
         "--config", default="configs/default.toml",

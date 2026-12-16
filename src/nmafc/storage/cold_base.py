@@ -72,6 +72,34 @@ class ColdStorageBase(ABC):
     def invalidate_facts(self, facts: list[tuple[str, str, int]]) -> int:
         return 0
 
+    # Physical erasure: hard-delete archive rows, FTS tokens, and verbatim turn
+    # text rather than stamping invalid_at. Returns (events_deleted,
+    # turn_texts_deleted).
+    def erase_entity(
+        self,
+        entity_name: str,
+        *,
+        scrub_turn_text: bool = True,
+        vacuum: bool = True,
+    ) -> tuple[int, int]:
+        return (0, 0)
+
+    def erase_facts(
+        self,
+        facts: list[tuple[str, str]],
+        *,
+        turns: list[int] | None = None,
+        scrub_turn_text: bool = True,
+        vacuum: bool = True,
+    ) -> tuple[int, int]:
+        return (0, 0)
+
+    def erase_conversation(self, *, vacuum: bool = True) -> tuple[int, int]:
+        return (0, 0)
+
+    def record_max_turn(self, turn: int) -> None:
+        return None
+
     @abstractmethod
     def count_active(self) -> int: ...
 

@@ -3,7 +3,8 @@ from __future__ import annotations
 import json
 import math
 import re
-from typing import TYPE_CHECKING
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any
 
 from nmafc.engine.reinforcement import reinforce
 from nmafc.integration.base import EmbeddingProvider
@@ -220,6 +221,21 @@ class QueryRouter:
         self._pending_reinforcements = {}
         return len(updates)
 
+    def drop_buffered_reinforcements(self, record_ids: Iterable[str]) -> int:
+        """Drop pending deferred LTP writebacks for erased or evicted records."""
+        dropped = 0
+        for rid in record_ids:
+            if self._pending_reinforcements.pop(rid, None) is not None:
+                dropped += 1
+        return dropped
+
+    def clear_state(self) -> None:
+        """Discard all in-memory router buffers and caches for this conversation."""
+        self._pending_reinforcements = {}
+        self._pending_turn = 0
+        self._turn_dates = None
+        self._query_vectors.clear()
+
     async def retrieve(
         self,
         query: str,
@@ -242,7 +258,7 @@ class QueryRouter:
         current_turn: int,
         *,
         top_k: int | None = None,
-    ) -> tuple[list[MemoryRecord], dict[str, tuple[float | None, str, int]]]:
+    ) -> tuple[list[MemoryRecord], list[tuple[float | None, str, int]]]:
         """Retrieve without mutating the store.
 
         Skips LTP reinforcement (neither writes nor buffers) and emits no
@@ -263,7 +279,7 @@ class QueryRouter:
         event_logger: EventLog | None,
         read_only: bool,
         top_k: int | None = None,
-    ) -> tuple[list[MemoryRecord], dict[str, tuple[float | None, str, int]]]:
+    ) -> tuple[list[MemoryRecord], list[tuple[float | None, str, int]]]:
         """Shared retrieval core.
 
         1. Searches Hot RAM (vector, top_k) and Cold ROM (semantic + keyword) in parallel.
@@ -476,7 +492,7 @@ class QueryRouter:
         return final_records, provenance
 
     @staticmethod
-    def _cold_row_to_record(row: dict) -> MemoryRecord:
+    def _cold_row_to_record(row: dict[str, Any]) -> MemoryRecord:
         """Rebuild a MemoryRecord from an archived event row.
 
         Archived rows carry no Hot RAM id, and none is invented: these records
@@ -804,9 +820,10 @@ class QueryRouter:
             return []
         seen = set(have)
         scores = source_scores(query, texts)
-        lo, hi = span if span else (None, None)
-        eligible = [t for t in texts
-                    if t not in seen and (lo is None or lo <= t <= hi)]
+        eligible = [
+            t for t in texts
+            if t not in seen and (span is None or span[0] <= t <= span[1])
+        ]
         ranked = sorted(eligible, key=lambda t: (-scores.get(t, 0.0), t))
         sims: dict[int, float] = {}
         qv = self._query_vectors.get(query)

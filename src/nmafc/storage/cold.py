@@ -43,6 +43,7 @@ class ColdStorage(ColdStorageBase):
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA secure_delete=ON")
         self._create_tables()
         # (ids, matrix) for this tenant's embedded rows, rebuilt lazily and
         # dropped on every append. Cold ROM is append-only and a conversation
@@ -149,6 +150,13 @@ class ColdStorage(ColdStorageBase):
                 PRIMARY KEY (agent_id, conversation_id, turn)
             );
 
+            CREATE TABLE IF NOT EXISTS turn_clock (
+                agent_id TEXT NOT NULL DEFAULT 'default',
+                conversation_id TEXT NOT NULL DEFAULT 'default',
+                max_turn INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (agent_id, conversation_id)
+            );
+
             CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts
                 USING fts5(entity_name, fact_content, content=memory_event_log, content_rowid=id);
 
@@ -156,6 +164,12 @@ class ColdStorage(ColdStorageBase):
             BEGIN
                 INSERT INTO memory_fts(rowid, entity_name, fact_content)
                 VALUES (new.id, new.entity_name, new.fact_content);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS memory_fts_delete AFTER DELETE ON memory_event_log
+            BEGIN
+                INSERT INTO memory_fts(memory_fts, rowid, entity_name, fact_content)
+                VALUES ('delete', old.id, old.entity_name, old.fact_content);
             END;
         """)
         # Databases written before related_entities and embedding existed are
@@ -208,9 +222,27 @@ class ColdStorage(ColdStorageBase):
                 valid_at,
             ),
         )
+        self._bump_turn_clock(turn)
         self._conn.commit()
         self._vector_cache = None
         return cursor.lastrowid  # type: ignore[return-value]
+
+    def _bump_turn_clock(self, turn: int) -> None:
+        if turn <= 0:
+            return
+        self._conn.execute(
+            """INSERT INTO turn_clock (agent_id, conversation_id, max_turn)
+               VALUES (?, ?, ?)
+               ON CONFLICT(agent_id, conversation_id)
+               DO UPDATE SET max_turn = MAX(turn_clock.max_turn, excluded.max_turn)""",
+            (self._agent_id, self._conversation_id, int(turn)),
+        )
+
+    def record_max_turn(self, turn: int) -> None:
+        if turn <= 0:
+            return
+        self._bump_turn_clock(turn)
+        self._conn.commit()
 
     def record_turn_timestamp(self, turn: int, occurred_at: str) -> None:
         """Note when a turn happened, so its facts can be dated at answer time.
@@ -396,6 +428,7 @@ class ColdStorage(ColdStorageBase):
         if not facts:
             return 0
         changed = 0
+        max_inv = 0
         for entity_name, fact_content, turn in facts:
             cursor = self._conn.execute(
                 """UPDATE memory_event_log SET invalid_at = ?
@@ -406,11 +439,213 @@ class ColdStorage(ColdStorageBase):
                  entity_name, fact_content),
             )
             changed += cursor.rowcount
+            if turn > max_inv:
+                max_inv = turn
+        if changed > 0 and max_inv > 0:
+            self._bump_turn_clock(max_inv)
         self._conn.commit()
         # Same reasoning as mark_inactive: the matrix is built from the rows
         # that survive the filter, so it is stale the moment one is withdrawn.
         self._vector_cache = None
         return changed
+
+    def _vacuum(self) -> None:
+        """Compact FTS5 and reclaim/zero deleted SQLite pages and WAL frames."""
+        self._conn.execute("INSERT INTO memory_fts(memory_fts) VALUES('optimize')")
+        self._conn.commit()
+        self._conn.execute("VACUUM")
+        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    def _scrub_turn_rows(self, turns: set[int]) -> int:
+        if not turns:
+            return 0
+        ordered = sorted(t for t in turns if t > 0)
+        if not ordered:
+            return 0
+        placeholders = ",".join("?" for _ in ordered)
+        params = (self._agent_id, self._conversation_id, *ordered)
+        cur = self._conn.execute(
+            f"""DELETE FROM turn_text
+                WHERE agent_id = ? AND conversation_id = ?
+                  AND turn IN ({placeholders})""",
+            params,
+        )
+        deleted = cur.rowcount
+        self._conn.execute(
+            f"""DELETE FROM turn_vectors
+                WHERE agent_id = ? AND conversation_id = ?
+                  AND turn IN ({placeholders})""",
+            params,
+        )
+        return deleted
+
+    def _scrub_entity_references(self, entity_name: str) -> int:
+        """Remove references to an erased entity from surviving archive rows."""
+        target = entity_name.lower()
+        updated = self._conn.execute(
+            """UPDATE memory_event_log SET overrides_entity = NULL
+               WHERE agent_id = ? AND conversation_id = ?
+                 AND LOWER(overrides_entity) = ?""",
+            (self._agent_id, self._conversation_id, target),
+        ).rowcount
+        rows = self._conn.execute(
+            """SELECT id, related_entities FROM memory_event_log
+               WHERE agent_id = ? AND conversation_id = ?
+                 AND related_entities IS NOT NULL""",
+            (self._agent_id, self._conversation_id),
+        ).fetchall()
+        for row in rows:
+            raw = row["related_entities"]
+            try:
+                links = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(links, list):
+                continue
+            cleaned = [x for x in links if str(x).lower() != target]
+            if len(cleaned) != len(links):
+                self._conn.execute(
+                    "UPDATE memory_event_log SET related_entities = ? WHERE id = ?",
+                    (json.dumps(cleaned), row["id"]),
+                )
+                updated += 1
+        return updated
+
+    def erase_entity(
+        self,
+        entity_name: str,
+        *,
+        scrub_turn_text: bool = True,
+        vacuum: bool = True,
+    ) -> tuple[int, int]:
+        """Physically delete every archive row for an entity (plus FTS5 & turn text)."""
+        target = entity_name.lower()
+        rows = self._conn.execute(
+            """SELECT turn, invalid_at FROM memory_event_log
+               WHERE agent_id = ? AND conversation_id = ?
+                 AND LOWER(entity_name) = ?""",
+            (self._agent_id, self._conversation_id, target),
+        ).fetchall()
+        turns: set[int] = set()
+        high_turn = 0
+        for row in rows:
+            t = int(row["turn"] or 0)
+            inv = int(row["invalid_at"] or 0)
+            if t > 0:
+                turns.add(t)
+            high_turn = max(high_turn, t, inv)
+        if high_turn > 0:
+            self._bump_turn_clock(high_turn)
+
+        cur = self._conn.execute(
+            """DELETE FROM memory_event_log
+               WHERE agent_id = ? AND conversation_id = ?
+                 AND LOWER(entity_name) = ?""",
+            (self._agent_id, self._conversation_id, target),
+        )
+        events_deleted = cur.rowcount
+        refs_scrubbed = self._scrub_entity_references(entity_name)
+        turn_texts_deleted = self._scrub_turn_rows(turns) if scrub_turn_text else 0
+
+        self._conn.commit()
+        self._vector_cache = None
+        self._turn_text_cache = None
+        self._turn_vector_cache = None
+        if vacuum and (events_deleted > 0 or turn_texts_deleted > 0 or refs_scrubbed > 0):
+            self._vacuum()
+        return events_deleted, turn_texts_deleted
+
+    def erase_facts(
+        self,
+        facts: list[tuple[str, str]],
+        *,
+        turns: list[int] | None = None,
+        scrub_turn_text: bool = True,
+        vacuum: bool = True,
+    ) -> tuple[int, int]:
+        """Physically delete matching (entity_name, fact_content) archive rows."""
+        affected_turns: set[int] = {t for t in (turns or []) if t and t > 0}
+        affected_entities: set[str] = set()
+        events_deleted = 0
+        high_turn = max(affected_turns, default=0)
+
+        for entity_name, fact_content in facts:
+            affected_entities.add(entity_name)
+            rows = self._conn.execute(
+                """SELECT turn, invalid_at FROM memory_event_log
+                   WHERE agent_id = ? AND conversation_id = ?
+                     AND entity_name = ? AND fact_content = ?""",
+                (self._agent_id, self._conversation_id, entity_name, fact_content),
+            ).fetchall()
+            for row in rows:
+                t = int(row["turn"] or 0)
+                inv = int(row["invalid_at"] or 0)
+                if t > 0:
+                    affected_turns.add(t)
+                high_turn = max(high_turn, t, inv)
+            cur = self._conn.execute(
+                """DELETE FROM memory_event_log
+                   WHERE agent_id = ? AND conversation_id = ?
+                     AND entity_name = ? AND fact_content = ?""",
+                (self._agent_id, self._conversation_id, entity_name, fact_content),
+            )
+            events_deleted += cur.rowcount
+
+        refs_scrubbed = 0
+        for entity_name in affected_entities:
+            rem = self._conn.execute(
+                """SELECT 1 FROM memory_event_log
+                   WHERE agent_id = ? AND conversation_id = ?
+                     AND LOWER(entity_name) = ? LIMIT 1""",
+                (self._agent_id, self._conversation_id, entity_name.lower()),
+            ).fetchone()
+            if rem is None:
+                refs_scrubbed += self._scrub_entity_references(entity_name)
+
+        if high_turn > 0:
+            self._bump_turn_clock(high_turn)
+        turn_texts_deleted = (
+            self._scrub_turn_rows(affected_turns) if scrub_turn_text else 0
+        )
+
+        self._conn.commit()
+        self._vector_cache = None
+        self._turn_text_cache = None
+        self._turn_vector_cache = None
+        if vacuum and (events_deleted > 0 or turn_texts_deleted > 0 or refs_scrubbed > 0):
+            self._vacuum()
+        return events_deleted, turn_texts_deleted
+
+    def erase_conversation(self, *, vacuum: bool = True) -> tuple[int, int]:
+        """Physically wipe all archive rows, turn text, timestamps, and clock for this scope."""
+        scope = (self._agent_id, self._conversation_id)
+        events_deleted = self._conn.execute(
+            "DELETE FROM memory_event_log WHERE agent_id = ? AND conversation_id = ?",
+            scope,
+        ).rowcount
+        turn_texts_deleted = self._conn.execute(
+            "DELETE FROM turn_text WHERE agent_id = ? AND conversation_id = ?",
+            scope,
+        ).rowcount
+        self._conn.execute(
+            "DELETE FROM turn_vectors WHERE agent_id = ? AND conversation_id = ?",
+            scope,
+        )
+        self._conn.execute(
+            "DELETE FROM turn_timestamps WHERE agent_id = ? AND conversation_id = ?",
+            scope,
+        )
+        self._conn.execute(
+            "DELETE FROM turn_clock WHERE agent_id = ? AND conversation_id = ?",
+            scope,
+        )
+        self._conn.commit()
+        self._vector_cache = None
+        self._turn_text_cache = None
+        self._turn_vector_cache = None
+        if vacuum:
+            self._vacuum()
+        return events_deleted, turn_texts_deleted
 
     def get_active_events(self) -> list[dict[str, Any]]:
         cursor = self._conn.execute(
@@ -497,7 +732,7 @@ class ColdStorage(ColdStorageBase):
                 results.append(row)
         return results
 
-    def _load_vectors(self):
+    def _load_vectors(self) -> tuple[list[int], Any]:
         """Build (ids, L2-normalised matrix) for this tenant's embedded rows."""
         if self._vector_cache is not None:
             return self._vector_cache
@@ -599,10 +834,14 @@ class ColdStorage(ColdStorageBase):
         # Returning early from turn_text alone would drop later ingest_updates
         # or forget turns.
         best = 0
-        for table in ("turn_text", "turn_timestamps"):
+        for table, col in (
+            ("turn_text", "MAX(turn)"),
+            ("turn_timestamps", "MAX(turn)"),
+            ("turn_clock", "max_turn"),
+        ):
             try:
                 row = self._conn.execute(
-                    f"SELECT MAX(turn) FROM {table} "
+                    f"SELECT {col} FROM {table} "
                     "WHERE agent_id = ? AND conversation_id = ?",
                     (self._agent_id, self._conversation_id),
                 ).fetchone()

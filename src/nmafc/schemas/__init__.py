@@ -1,6 +1,7 @@
 from nmafc.schemas.events import EventType, MemoryEvent
 from nmafc.schemas.memory import (
     DecayConfig,
+    EraseResult,
     MemoryHit,
     MemoryRecord,
     MemoryStateUpdate,
@@ -13,6 +14,7 @@ from nmafc.schemas.memory import (
 
 __all__ = [
     "DecayConfig",
+    "EraseResult",
     "EventType",
     "MemoryEvent",
     "MemoryHit",

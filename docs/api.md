@@ -6,7 +6,7 @@ Import from the package root:
 ```python
 from nmafc import (
     NeuromorphicMemory, SyncNeuromorphicMemory, NMafcConfig,
-    RecallResult, RememberResult,
+    RecallResult, RememberResult, EraseResult,
     NmafcError, MissingAPIKeyError, MissingExtraError,
     ProviderNotConfiguredError, StorageError,
 )
@@ -47,8 +47,11 @@ async with NeuromorphicMemory.from_openai() as mem:
 | `async process_turn(user_msg, conversation_history)` | reply + extraction result | Full pipeline in one LLM call: recall relevant memory, generate the reply grounded in it, extract this turn's facts, write cold archive, suppress overrides, upsert hot records, decay, prune, consolidate on schedule. |
 | `async remember(messages, *, agent_id=None, conversation_id=None, occurred_at=None)` | `RememberResult` | Store what a transcript said without generating a reply. Same ingest path as `process_turn`; an unusable transcript yields an empty result rather than raising. |
 | `async recall(query, *, agent_id=None, conversation_id=None, top_k=None, turn=None)` | `RecallResult` | Read-only retrieval: bounded context string + scored hits. Never mutates the store, never emits events. |
-| `async forget_entity(entity_name)` | — | Remove an entity and its records from hot storage, log the removal. |
-| `async forget_record(record_id)` | — | Remove one record by id. |
+| `async forget_entity(entity_name)` | `int` | Soft-forget: stamp `invalid_at` on active records in Hot RAM and Cold ROM while keeping temporal history. |
+| `async forget_record(record_id)` | `bool` | Soft-forget one record by id, preserving Cold ROM history. |
+| `async erase_entity(entity_name, *, scrub_turn_text=True, purge_storage=True)` | `EraseResult` | Physical hard delete: remove all rows for an entity across Hot RAM, Cold ROM (including FTS5 and verbatim source turns when `scrub_turn_text=True`), and EventLog, scrub dangling links, and compact/vacuum storage when `purge_storage=True`. |
+| `async erase_record(record_id, *, scrub_turn_text=True, purge_storage=True)` | `EraseResult` | Physical hard delete of one record by id across all tiers, with optional turn-text scrub and storage compaction/vacuum. |
+| `async erase_conversation(*, purge_storage=True)` | `EraseResult` | Physical hard delete of every record, turn text, timestamp, and cognitive event for the bound `(agent_id, conversation_id)` scope, resetting `current_turn` to 0. |
 | `async ingest_updates(updates)` | — | Inject facts without an LLM call (e.g. importing from another system). |
 | `async consolidate()` | `int` | Run the consolidation ("REM sleep") pass now instead of on schedule. Returns records consolidated. |
 | `async rollback(to_turn)` | `int` | Rebuild hot state as of an earlier turn from the append-only cold archive. Returns events replayed. |
@@ -76,8 +79,9 @@ Blocking wrapper over the same engine — identical constructor classmethods
 plus `from_providers(llm_provider, embedding_provider, config=None)` for
 injected provider objects. Methods mirror the async class without `await`,
 named `process_turn_sync`, `ingest_updates_sync`, `consolidate_sync`,
-`rollback_sync`; `recall`, `remember`, `forget_entity`, `forget_record` are
-sync directly. Supports `with` blocks (`__enter__`/`__exit__` call `close()`).
+`rollback_sync`; `recall`, `remember`, `forget_entity`, `forget_record`,
+`erase_entity`, `erase_record`, and `erase_conversation` are sync directly.
+Supports `with` blocks (`__enter__`/`__exit__` call `close()`).
 
 ## `NMafcConfig`
 
@@ -120,6 +124,19 @@ Returned by `remember`.
 | `updates_ingested` | `int` | Facts written to hot storage |
 | `overrides_suppressed` | `int` | Older records displaced by this ingest |
 | `consolidated` | `bool` | Whether this call also triggered the scheduled consolidation pass |
+| `agent_id`, `conversation_id` | `str` | Tenant scope |
+
+## `EraseResult`
+
+Returned by `erase_entity`, `erase_record`, and `erase_conversation`.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `hot_deleted` | `int` | Records physically deleted from Hot RAM (LanceDB) |
+| `cold_deleted` | `int` | Archive rows physically deleted from Cold ROM (SQLite / PostgreSQL) |
+| `turn_texts_deleted` | `int` | Verbatim source turn rows scrubbed from Cold ROM `turn_text` |
+| `events_deleted` | `int` | Cognitive events deleted from `EventLog` |
+| `purged_on_disk` | `bool` | Whether LanceDB version compaction/purge and SQLite `VACUUM` + WAL truncate ran |
 | `agent_id`, `conversation_id` | `str` | Tenant scope |
 
 ## Exceptions

@@ -176,6 +176,18 @@ class RememberResult(BaseModel):
 
 
 
+class EraseResult(BaseModel):
+    """Outcome of physically erasing memories across Hot RAM, Cold ROM, and EventLog."""
+
+    hot_deleted: int = 0
+    cold_deleted: int = 0
+    turn_texts_deleted: int = 0
+    events_deleted: int = 0
+    purged_on_disk: bool = False
+    agent_id: str = "default"
+    conversation_id: str = "default"
+
+
 class DecayConfig(BaseModel):
     """All tunable hyperparameters for the cognitive decay engine."""
 
@@ -616,6 +628,14 @@ class DecayConfig(BaseModel):
     exclude_invalidated: bool = Field(
         default=True,
         description="Exclude records with invalid_at set from normal search. When False, they are deprioritized by reranker instead.",
+    )
+    evict_invalidated_from_hot: bool = Field(
+        default=False,
+        description=(
+            "When True, overrides and soft forget_* physically delete superseded "
+            "rows from Hot RAM instead of freezing their weight there; Cold ROM "
+            "still retains the invalidated history."
+        ),
     )
 
     def get_lambda_base(self, memory_type: MemoryType) -> float:

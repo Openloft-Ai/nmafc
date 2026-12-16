@@ -29,6 +29,7 @@ class EventLog:
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA secure_delete=ON")
         self._create_tables()
 
     def _create_tables(self) -> None:
@@ -197,6 +198,67 @@ class EventLog:
             (self._agent_id, self._conversation_id),
         )
         return {row["event_type"]: row["count"] for row in cursor.fetchall()}
+
+    def _vacuum(self) -> None:
+        self._conn.commit()
+        self._conn.execute("VACUUM")
+        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    def erase_entity(
+        self,
+        entity_name: str,
+        *,
+        record_ids: list[str] | None = None,
+        vacuum: bool = True,
+    ) -> int:
+        """Physically delete cognitive events referencing an entity or its record IDs."""
+        target = entity_name.lower()
+        cur = self._conn.execute(
+            """DELETE FROM memory_events
+               WHERE agent_id = ? AND conversation_id = ?
+                 AND (LOWER(entity_name) = ? OR LOWER(suppressed_by) = ?)""",
+            (self._agent_id, self._conversation_id, target, target),
+        )
+        deleted = cur.rowcount
+        if record_ids:
+            unique_ids = sorted(set(record_ids))
+            placeholders = ",".join("?" for _ in unique_ids)
+            cur2 = self._conn.execute(
+                f"""DELETE FROM memory_events
+                    WHERE agent_id = ? AND conversation_id = ?
+                      AND record_id IN ({placeholders})""",
+                (self._agent_id, self._conversation_id, *unique_ids),
+            )
+            deleted += cur2.rowcount
+        self._conn.commit()
+        if vacuum and deleted > 0:
+            self._vacuum()
+        return deleted
+
+    def erase_record(self, record_id: str, *, vacuum: bool = True) -> int:
+        """Physically delete cognitive events for a specific record ID."""
+        cur = self._conn.execute(
+            """DELETE FROM memory_events
+               WHERE agent_id = ? AND conversation_id = ? AND record_id = ?""",
+            (self._agent_id, self._conversation_id, record_id),
+        )
+        deleted = cur.rowcount
+        self._conn.commit()
+        if vacuum and deleted > 0:
+            self._vacuum()
+        return deleted
+
+    def erase_conversation(self, *, vacuum: bool = True) -> int:
+        """Physically delete all cognitive events for this tenant scope."""
+        cur = self._conn.execute(
+            "DELETE FROM memory_events WHERE agent_id = ? AND conversation_id = ?",
+            (self._agent_id, self._conversation_id),
+        )
+        deleted = cur.rowcount
+        self._conn.commit()
+        if vacuum:
+            self._vacuum()
+        return deleted
 
     def close(self) -> None:
         self._conn.close()

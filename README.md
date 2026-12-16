@@ -109,6 +109,8 @@ When the LLM detects a contradicting fact (e.g., "I moved to Berlin" contradicts
 
 Zero hallucination for contradictions — invalidated facts cannot be retrieved. Unlike the previous weight-suppression approach, the temporal history is preserved: both "lived in Paris (turn 1-5)" and "lives in Berlin (turn 5-present)" remain in storage for rollback and temporal queries.
 
+When true deletion (such as GDPR right-to-erasure or secret removal) is required instead of temporal invalidation, use `erase_entity()`, `erase_record()`, or `erase_conversation()` (REST `DELETE /v1/memories/{id}?hard=true`, `DELETE /v1/memories?hard=true`, or MCP `memory_forget(..., hard_delete=True)` / `memory_erase_conversation(..., confirm=True)`). These physically delete matching data across Hot RAM, Cold ROM (including FTS5 and verbatim source turns), and the cognitive EventLog, then compact/purge LanceDB versions and `VACUUM` + WAL-truncate SQLite so deleted bytes do not remain on disk. Set `DecayConfig.evict_invalidated_from_hot=True` if you also want overrides and soft `forget_*` to evict invalidated rows from Hot RAM immediately while keeping Cold ROM history.
+
 ### 5. Spreading Activation (Graph Traversal)
 
 Retrieval goes beyond single-hop vector search:

@@ -4,6 +4,7 @@ import asyncio
 import os
 import re
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from nmafc.engine.consolidation import MemoryConsolidator
 from nmafc.engine.decay import build_entity_graph, decay_all
@@ -17,7 +18,9 @@ from nmafc.integration.base import EmbeddingProvider, LLMProvider
 from nmafc.integration.extraction_gate import TurnQueue, Verdict, batch_text, classify_turn
 from nmafc.integration.extractor import StateExtractor
 from nmafc.integration.query_router import QueryRouter
+from nmafc.schemas.events import MemoryEvent
 from nmafc.schemas.memory import (
+    EraseResult,
     MemoryHit,
     MemoryRecord,
     MemoryStateUpdate,
@@ -29,6 +32,9 @@ from nmafc.storage.cold_base import ColdStorageBase
 from nmafc.storage.config import NMafcConfig
 from nmafc.storage.event_log import EventLog
 from nmafc.storage.hot import HotStorage
+
+if TYPE_CHECKING:
+    from nmafc.integration.write_gate import GatedExtractor
 
 # Seconds to wait on the embedding-dimension probe before falling back to the
 # configured dimension. Bounded because the probe can block indefinitely.
@@ -136,6 +142,7 @@ class NeuromorphicMemory:
                 "NMAFC_WRITE_GATE_K must be an integer; got "
                 f"{os.environ['NMAFC_WRITE_GATE_K']!r}"
             ) from exc
+        self._extractor: StateExtractor | GatedExtractor
         if gate_k > 1:
             from nmafc.integration.write_gate import GatedExtractor
 
@@ -272,7 +279,7 @@ class NeuromorphicMemory:
     async def process_turn(
         self,
         user_msg: str,
-        conversation_history: list[dict] | None = None,
+        conversation_history: list[dict[str, Any]] | None = None,
         occurred_at: str | None = None,
     ) -> str:
         """Process a single conversation turn through the full neuromorphic pipeline.
@@ -407,8 +414,8 @@ class NeuromorphicMemory:
         )
 
     def _split_transcript(
-        self, messages: list[dict]
-    ) -> tuple[str, list[dict]] | None:
+        self, messages: list[dict[str, Any]]
+    ) -> tuple[str, list[dict[str, Any]]] | None:
         """Split a chat transcript into the turn to store and prior context.
 
         The most recent user message is the turn; everything before it is
@@ -428,7 +435,7 @@ class NeuromorphicMemory:
 
     async def remember(
         self,
-        messages: list[dict],
+        messages: list[dict[str, Any]],
         *,
         agent_id: str | None = None,
         conversation_id: str | None = None,
@@ -647,7 +654,11 @@ class NeuromorphicMemory:
             return 0
         self._current_turn += 1
         if active:
-            self._hot.set_invalid_at_many([(r.id, self._current_turn) for r in active])
+            if self._decay_config.evict_invalidated_from_hot:
+                self._router.drop_buffered_reinforcements([r.id for r in active])
+                self._hot.delete_many([r.id for r in active])
+            else:
+                self._hot.set_invalid_at_many([(r.id, self._current_turn) for r in active])
 
         # Propagate the invalidation to Cold ROM too, mirroring the override path:
         # otherwise Cold ROM never sees this turn (so reopen rewinds the turn
@@ -698,7 +709,11 @@ class NeuromorphicMemory:
         if record is None or record.invalid_at is not None:
             return False
         self._current_turn += 1
-        self._hot.set_invalid_at_many([(record_id, self._current_turn)])
+        if self._decay_config.evict_invalidated_from_hot:
+            self._router.drop_buffered_reinforcements([record_id])
+            self._hot.delete(record_id)
+        else:
+            self._hot.set_invalid_at_many([(record_id, self._current_turn)])
         self._cold.invalidate_facts([
             (record.entity_name, record.fact_content, self._current_turn)
         ])
@@ -708,6 +723,145 @@ class NeuromorphicMemory:
             )
         )
         return True
+
+    async def erase_entity(
+        self,
+        entity_name: str,
+        *,
+        agent_id: str | None = None,
+        conversation_id: str | None = None,
+        scrub_turn_text: bool = True,
+        purge_storage: bool = True,
+    ) -> EraseResult:
+        """Physically erase every record and trace of an entity across all stores.
+
+        Unlike `forget_entity()` (which retains an invalidated historical record
+        in Cold ROM), `erase_entity()` permanently removes matching rows from
+        Hot RAM, Cold ROM (including FTS5 and, when `scrub_turn_text=True`, the
+        verbatim source turns), and the cognitive EventLog, scrubs dangling
+        entity links on surviving records, and compacts/vacuums storage when
+        `purge_storage=True`.
+
+        The conversation's turn clock is preserved monotonically in Cold ROM so
+        reopening the store never rewinds `current_turn`.
+        """
+        agent, conv = self._resolve_tenant(agent_id, conversation_id)
+        if self._current_turn > 0:
+            self._cold.record_max_turn(self._current_turn)
+
+        target = entity_name.lower()
+        matching_hot_ids = [
+            r.id for r in self._hot.get_all() if r.entity_name.lower() == target
+        ]
+        if matching_hot_ids:
+            self._router.drop_buffered_reinforcements(matching_hot_ids)
+
+        hot_removed = self._hot.erase_entity(entity_name, purge_versions=False)
+        cold_deleted, turn_texts_deleted = self._cold.erase_entity(
+            entity_name, scrub_turn_text=scrub_turn_text, vacuum=purge_storage,
+        )
+        events_deleted = self._event_log.erase_entity(
+            entity_name,
+            record_ids=[r.id for r in hot_removed],
+            vacuum=purge_storage,
+        )
+        changed = bool(
+            hot_removed or cold_deleted > 0 or turn_texts_deleted > 0 or events_deleted > 0
+        )
+        hot_purged = self._hot.purge_versions() if (purge_storage and changed) else False
+        return EraseResult(
+            hot_deleted=len(hot_removed),
+            cold_deleted=cold_deleted,
+            turn_texts_deleted=turn_texts_deleted,
+            events_deleted=events_deleted,
+            purged_on_disk=bool(purge_storage and hot_purged),
+            agent_id=agent,
+            conversation_id=conv,
+        )
+
+    async def erase_record(
+        self,
+        record_id: str,
+        *,
+        agent_id: str | None = None,
+        conversation_id: str | None = None,
+        scrub_turn_text: bool = True,
+        purge_storage: bool = True,
+    ) -> EraseResult:
+        """Physically erase a single memory record across Hot RAM, Cold ROM, and EventLog.
+
+        Unlike `forget_record()`, this permanently deletes the record (even if
+        already invalidated), removes its Cold ROM archive rows and source turn
+        text (when `scrub_turn_text=True`), deletes matching EventLog entries,
+        and purges on-disk versions/pages when `purge_storage=True`.
+        """
+        agent, conv = self._resolve_tenant(agent_id, conversation_id)
+        if self._current_turn > 0:
+            self._cold.record_max_turn(self._current_turn)
+
+        self._router.drop_buffered_reinforcements([record_id])
+        record = self._hot.erase_record(record_id, purge_versions=False)
+
+        cold_deleted = 0
+        turn_texts_deleted = 0
+        if record is not None:
+            turns = [t for t in (record.created_at_turn, record.valid_at) if t]
+            cold_deleted, turn_texts_deleted = self._cold.erase_facts(
+                [(record.entity_name, record.fact_content)],
+                turns=turns,
+                scrub_turn_text=scrub_turn_text,
+                vacuum=purge_storage,
+            )
+
+        events_deleted = self._event_log.erase_record(
+            record_id, vacuum=purge_storage,
+        )
+        changed = bool(
+            record is not None or cold_deleted > 0 or turn_texts_deleted > 0 or events_deleted > 0
+        )
+        hot_purged = self._hot.purge_versions() if (purge_storage and changed) else False
+        return EraseResult(
+            hot_deleted=1 if record is not None else 0,
+            cold_deleted=cold_deleted,
+            turn_texts_deleted=turn_texts_deleted,
+            events_deleted=events_deleted,
+            purged_on_disk=bool(purge_storage and hot_purged),
+            agent_id=agent,
+            conversation_id=conv,
+        )
+
+    async def erase_conversation(
+        self,
+        *,
+        agent_id: str | None = None,
+        conversation_id: str | None = None,
+        purge_storage: bool = True,
+    ) -> EraseResult:
+        """Physically erase every memory, turn text, timestamp, and event for this scope.
+
+        Also clears in-memory router buffers/caches and queued extraction-gate
+        turns, and resets `current_turn` to 0 for this conversation.
+        """
+        agent, conv = self._resolve_tenant(agent_id, conversation_id)
+        self._router.clear_state()
+        self._pending_extractions.drain()
+
+        hot_deleted = self._hot.erase_conversation(purge_versions=False)
+        cold_deleted, turn_texts_deleted = self._cold.erase_conversation(
+            vacuum=purge_storage,
+        )
+        events_deleted = self._event_log.erase_conversation(vacuum=purge_storage)
+        hot_purged = self._hot.purge_versions() if purge_storage else False
+        self._current_turn = 0
+        return EraseResult(
+            hot_deleted=hot_deleted,
+            cold_deleted=cold_deleted,
+            turn_texts_deleted=turn_texts_deleted,
+            events_deleted=events_deleted,
+            purged_on_disk=bool(purge_storage and hot_purged),
+            agent_id=agent,
+            conversation_id=conv,
+        )
 
     async def ingest_updates(
         self,
@@ -847,11 +1001,16 @@ class NeuromorphicMemory:
 
             overrides = detect_override(update, existing)
             if overrides:
-                invalidations = [
-                    (old_record.id, self._current_turn)
-                    for old_record in overrides
-                ]
-                self._hot.set_invalid_at_many(invalidations)
+                override_ids = [old_record.id for old_record in overrides]
+                if self._decay_config.evict_invalidated_from_hot:
+                    self._router.drop_buffered_reinforcements(override_ids)
+                    self._hot.delete_many(override_ids)
+                else:
+                    invalidations = [
+                        (old_record.id, self._current_turn)
+                        for old_record in overrides
+                    ]
+                    self._hot.set_invalid_at_many(invalidations)
                 # The archive has to hear about it too. The router queries Cold
                 # ROM on every retrieval, so a fact withdrawn from Hot RAM alone
                 # is pulled straight back by the next keyword or vector hit and
@@ -960,7 +1119,7 @@ class NeuromorphicMemory:
         self._current_turn = to_turn
         return restored
 
-    def get_hot_stats(self) -> dict:
+    def get_hot_stats(self) -> dict[str, Any]:
         """Get statistics about the current Hot RAM state."""
         all_records = self._hot.get_all()
         if not all_records:
@@ -978,21 +1137,21 @@ class NeuromorphicMemory:
             "types": type_counts,
         }
 
-    def get_cold_stats(self) -> dict:
+    def get_cold_stats(self) -> dict[str, Any]:
         """Get statistics about the Cold ROM event log."""
         return {
             "total_events": self._cold.count_total(),
             "active_events": self._cold.count_active(),
         }
 
-    def get_event_stats(self) -> dict:
+    def get_event_stats(self) -> dict[str, Any]:
         """Get statistics about the cognitive event log."""
         return {
             "total_events": self._event_log.count(),
             "by_type": self._event_log.count_by_type(),
         }
 
-    def get_events(self, **kwargs) -> list:
+    def get_events(self, **kwargs: Any) -> list[MemoryEvent]:
         """Query cognitive events with flexible filters.
 
         Keyword args: turn_from, turn_to, event_types, entity_name,
@@ -1000,11 +1159,13 @@ class NeuromorphicMemory:
         """
         return self._event_log.query(**kwargs)
 
-    def get_event_timeline(self, limit: int = 100) -> list[dict]:
+    def get_event_timeline(self, limit: int = 100) -> list[dict[str, Any]]:
         """Aggregated event counts per turn, grouped by event type."""
         return self._event_log.get_timeline(limit=limit)
 
-    def get_entity_events(self, entity_name: str, limit: int = 50) -> list:
+    def get_entity_events(
+        self, entity_name: str, limit: int = 50
+    ) -> list[MemoryEvent]:
         """All cognitive events for a specific entity."""
         return self._event_log.get_entity_history(entity_name, limit=limit)
 
@@ -1133,7 +1294,7 @@ class SyncNeuromorphicMemory:
     def process_turn_sync(
         self,
         user_msg: str,
-        conversation_history: list[dict] | None = None,
+        conversation_history: list[dict[str, Any]] | None = None,
     ) -> str:
         return asyncio.run(self._memory.process_turn(user_msg, conversation_history))
 
@@ -1157,7 +1318,7 @@ class SyncNeuromorphicMemory:
 
     def remember(
         self,
-        messages: list[dict],
+        messages: list[dict[str, Any]],
         *,
         agent_id: str | None = None,
         conversation_id: str | None = None,
@@ -1193,28 +1354,80 @@ class SyncNeuromorphicMemory:
             record_id, agent_id=agent_id, conversation_id=conversation_id,
         ))
 
+    def erase_entity(
+        self,
+        entity_name: str,
+        *,
+        agent_id: str | None = None,
+        conversation_id: str | None = None,
+        scrub_turn_text: bool = True,
+        purge_storage: bool = True,
+    ) -> EraseResult:
+        """Sync variant of `NeuromorphicMemory.erase_entity`."""
+        return asyncio.run(self._memory.erase_entity(
+            entity_name,
+            agent_id=agent_id,
+            conversation_id=conversation_id,
+            scrub_turn_text=scrub_turn_text,
+            purge_storage=purge_storage,
+        ))
+
+    def erase_record(
+        self,
+        record_id: str,
+        *,
+        agent_id: str | None = None,
+        conversation_id: str | None = None,
+        scrub_turn_text: bool = True,
+        purge_storage: bool = True,
+    ) -> EraseResult:
+        """Sync variant of `NeuromorphicMemory.erase_record`."""
+        return asyncio.run(self._memory.erase_record(
+            record_id,
+            agent_id=agent_id,
+            conversation_id=conversation_id,
+            scrub_turn_text=scrub_turn_text,
+            purge_storage=purge_storage,
+        ))
+
+    def erase_conversation(
+        self,
+        *,
+        agent_id: str | None = None,
+        conversation_id: str | None = None,
+        purge_storage: bool = True,
+    ) -> EraseResult:
+        """Sync variant of `NeuromorphicMemory.erase_conversation`."""
+        return asyncio.run(self._memory.erase_conversation(
+            agent_id=agent_id,
+            conversation_id=conversation_id,
+            purge_storage=purge_storage,
+        ))
+
     def consolidate_sync(self) -> int:
         return asyncio.run(self._memory.consolidate())
 
     def rollback_sync(self, to_turn: int) -> int:
         return asyncio.run(self._memory.rollback(to_turn))
 
-    def get_hot_stats(self) -> dict:
+    def get_hot_stats(self) -> dict[str, Any]:
         return self._memory.get_hot_stats()
 
-    def get_cold_stats(self) -> dict:
+    def get_cold_stats(self) -> dict[str, Any]:
         return self._memory.get_cold_stats()
 
-    def get_event_stats(self) -> dict:
+    def get_event_stats(self) -> dict[str, Any]:
         return self._memory.get_event_stats()
 
-    def get_events(self, **kwargs) -> list:
+    def get_events(self, **kwargs: Any) -> list[MemoryEvent]:
         return self._memory.get_events(**kwargs)
 
-    def get_event_timeline(self, limit: int = 100) -> list[dict]:
+    def get_event_timeline(self, limit: int = 100) -> list[dict[str, Any]]:
         return self._memory.get_event_timeline(limit=limit)
 
-    def get_entity_events(self, entity_name: str, limit: int = 50) -> list:
+    def get_entity_events(
+        self, entity_name: str, limit: int = 50
+    ) -> list[MemoryEvent]:
         return self._memory.get_entity_events(entity_name, limit=limit)
 
     def maintain(self) -> bool:

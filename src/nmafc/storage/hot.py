@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Callable, Optional, TypeVar
 
@@ -500,6 +501,91 @@ class HotStorage:
             return False
         return True
 
+    def purge_versions(self) -> bool:
+        """Compact fragments and immediately prune old Lance table versions.
+
+        Unlike `compact()`, which retains recent versions for time-travel
+        recovery, physical erasure must discard superseded fragments and
+        manifests right away so deleted fact bytes cannot linger on disk.
+        """
+        optimize = getattr(self._table, "optimize", None)
+        if optimize is None:
+            return False
+        try:
+            optimize(cleanup_older_than=timedelta(0), delete_unverified=True)
+            # Re-open onto the freshly compacted head so later reads on this
+            # handle do not hit a stale-fragment IO error.
+            self._table = self._db.open_table(TABLE_NAME)
+        except Exception:  # noqa: BLE001
+            return False
+        return True
+
+    def erase_entity(
+        self, entity_name: str, *, purge_versions: bool = True
+    ) -> list[MemoryRecord]:
+        """Physically remove all Hot RAM records for `entity_name` (case-insensitive)
+        and scrub dangling `related_entities` pointers from surviving records.
+
+        Deletes by record UUID rather than entity name so the erased entity
+        string is not written into LanceDB transaction predicates.
+        """
+        target = entity_name.lower()
+        all_records = self.get_all()
+        matched = [r for r in all_records if r.entity_name.lower() == target]
+        matched_ids = {r.id for r in matched}
+        if matched:
+            self.delete_many([r.id for r in matched])
+
+        relation_updates: list[tuple[str, list[str]]] = []
+        for rec in all_records:
+            if rec.id in matched_ids:
+                continue
+            cleaned = [rel for rel in rec.related_entities if rel.lower() != target]
+            if len(cleaned) != len(rec.related_entities):
+                relation_updates.append((rec.id, cleaned))
+        if relation_updates:
+            self.apply_relation_updates(relation_updates)
+
+        if purge_versions:
+            self.purge_versions()
+        return matched
+
+    def erase_record(
+        self, record_id: str, *, purge_versions: bool = True
+    ) -> Optional[MemoryRecord]:
+        """Physically remove a single Hot RAM record by id."""
+        record = self.get_record(record_id)
+        if record is not None:
+            self.delete(record_id)
+            target = record.entity_name.lower()
+            surviving = self.get_all()
+            if not any(r.entity_name.lower() == target for r in surviving):
+                relation_updates: list[tuple[str, list[str]]] = []
+                for rec in surviving:
+                    cleaned = [rel for rel in rec.related_entities if rel.lower() != target]
+                    if len(cleaned) != len(rec.related_entities):
+                        relation_updates.append((rec.id, cleaned))
+                if relation_updates:
+                    self.apply_relation_updates(relation_updates)
+        if purge_versions:
+            self.purge_versions()
+        return record
+
+    def erase_conversation(self, *, purge_versions: bool = True) -> int:
+        """Physically remove all Hot RAM records for this agent + conversation."""
+        count = int(
+            self._retry_read(
+                lambda t: t.count_rows(self._scope_filter)
+                if hasattr(t, "count_rows")
+                else len(t.search().where(self._scope_filter).to_list())
+            )
+        )
+        if count:
+            self._table.delete(self._scope_filter)
+        if purge_versions:
+            self.purge_versions()
+        return count
+
     def delete(self, record_id: str) -> None:
         self._table.delete(f"{self._scope_filter} AND id = {_sql_str(record_id)}")
 
@@ -567,7 +653,7 @@ class HotStorage:
             return None
         return self._row_to_record(results[0])
 
-    def _row_to_record(self, row: dict) -> MemoryRecord:
+    def _row_to_record(self, row: dict[str, Any]) -> MemoryRecord:
         rel = row.get("related_entities")
         if rel is None:
             rel_list = []

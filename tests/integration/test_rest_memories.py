@@ -9,6 +9,10 @@ bearer-key gate (open when unconfigured, enforced when configured), and
 
 from __future__ import annotations
 
+from collections.abc import Generator
+from pathlib import Path
+from typing import Any
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -38,13 +42,15 @@ class MockLLMProvider(LLMProvider):
     def add_response(self, text: str, updates: list[MemoryStateUpdate]) -> None:
         self._queue.append((text, updates))
 
-    async def chat_with_extraction(self, messages, system_prompt):
+    async def chat_with_extraction(
+        self, messages: list[dict[str, Any]], system_prompt: str
+    ) -> tuple[str, list[MemoryStateUpdate]]:
         if not self._queue:
             return "", []
         return self._queue.pop(0)
 
 
-def _fact(text: str, entity: str = "pet", **kwargs) -> MemoryStateUpdate:
+def _fact(text: str, entity: str = "pet", **kwargs: Any) -> MemoryStateUpdate:
     return MemoryStateUpdate(
         entity_name=entity,
         fact_content=text,
@@ -54,7 +60,9 @@ def _fact(text: str, entity: str = "pet", **kwargs) -> MemoryStateUpdate:
 
 
 @pytest.fixture
-def client(tmp_path, monkeypatch):
+def client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Generator[tuple[TestClient, MockLLMProvider], None, None]:
     monkeypatch.setenv("NMAFC_EMBEDDING_DIM", str(EMBED_DIM))
     monkeypatch.setenv("NMAFC_HOT_URI", str(tmp_path / "hot.lancedb"))
     monkeypatch.setenv("NMAFC_COLD_URI", str(tmp_path / "cold.db"))
@@ -82,12 +90,18 @@ def client(tmp_path, monkeypatch):
         yield c, llm
 
 
-def _add(client, messages, llm, updates, **tenant):
+def _add(
+    client: TestClient,
+    messages: list[dict[str, Any]],
+    llm: MockLLMProvider,
+    updates: list[MemoryStateUpdate],
+    **tenant: Any,
+) -> Any:
     llm.add_response("", updates)
     return client.post("/v1/memories", json={"messages": messages, **tenant})
 
 
-def test_memories_lifecycle(client):
+def test_memories_lifecycle(client: tuple[TestClient, MockLLMProvider]) -> None:
     c, llm = client
 
     resp = _add(c, [
@@ -135,7 +149,9 @@ def test_memories_lifecycle(client):
     assert gone.json()["results"] == []
 
 
-def test_list_and_tombstoned_archive(client):
+def test_list_and_tombstoned_archive(
+    client: tuple[TestClient, MockLLMProvider],
+) -> None:
     c, llm = client
     _add(c, [{"role": "user", "content": "I like espresso"}], llm,
          [_fact("Loves espresso.", entity="coffee")], user_id="u-2")
@@ -145,7 +161,9 @@ def test_list_and_tombstoned_archive(client):
     assert any(r["entity_name"] == "coffee" for r in listed.json()["results"])
 
 
-def test_auth_gate(client, monkeypatch):
+def test_auth_gate(
+    client: tuple[TestClient, MockLLMProvider], monkeypatch: pytest.MonkeyPatch
+) -> None:
     c, _ = client
 
     # No keys configured -> open.
@@ -164,7 +182,7 @@ def test_auth_gate(client, monkeypatch):
     assert ok.status_code == 200
 
 
-def test_llms_txt(client):
+def test_llms_txt(client: tuple[TestClient, MockLLMProvider]) -> None:
     c, _ = client
     resp = c.get("/llms.txt")
     assert resp.status_code == 200
@@ -172,7 +190,9 @@ def test_llms_txt(client):
     assert "/v1/chat/completions" in resp.text
 
 
-def test_api_memory_search_returns_200_and_matches(client):
+def test_api_memory_search_returns_200_and_matches(
+    client: tuple[TestClient, MockLLMProvider],
+) -> None:
     """Regression: GET /api/memory/search used to be a sync route calling
     asyncio.get_event_loop() inside an AnyIO worker thread, raising 500 on
     Python 3.11+/3.12+."""
@@ -192,3 +212,71 @@ def test_api_memory_search_returns_200_and_matches(client):
     assert hits[0]["record"]["entity_name"] == "location"
     assert hits[0]["record"]["fact_content"] == "Lives in Berlin."
     assert "score" in hits[0]
+
+
+def test_hard_delete_record_and_conversation(
+    client: tuple[TestClient, MockLLMProvider],
+) -> None:
+    c, llm = client
+
+    _add(
+        c,
+        [{"role": "user", "content": "My API secret is CANARY_REST_42"}],
+        llm,
+        [_fact("API secret is CANARY_REST_42.", entity="api_secret")],
+        user_id="u-hard",
+    )
+    _add(
+        c,
+        [{"role": "user", "content": "I live in Lisbon"}],
+        llm,
+        [_fact("Lives in Lisbon.", entity="city")],
+        user_id="u-hard",
+    )
+    # A second tenant whose data must survive u-hard's wipe.
+    _add(
+        c,
+        [{"role": "user", "content": "I live in Oslo"}],
+        llm,
+        [_fact("Lives in Oslo.", entity="city")],
+        user_id="u-keep",
+    )
+
+    listed = c.get("/v1/memories", params={"user_id": "u-hard"}).json()["results"]
+    secret_id = next(r["id"] for r in listed if r["entity_name"] == "api_secret")
+
+    # Hard delete one record.
+    erased = c.delete(
+        f"/v1/memories/{secret_id}", params={"user_id": "u-hard", "hard": "true"}
+    )
+    assert erased.status_code == 200
+    body = erased.json()
+    assert body["hot_deleted"] == 1
+    assert body["cold_deleted"] >= 1
+    assert body["purged_on_disk"] is True
+
+    # Gone from GET and from search; repeating hard delete returns 404.
+    assert c.get(f"/v1/memories/{secret_id}", params={"user_id": "u-hard"}).status_code == 404
+    assert (
+        c.delete(
+            f"/v1/memories/{secret_id}", params={"user_id": "u-hard", "hard": "true"}
+        ).status_code
+        == 404
+    )
+    after = c.post(
+        "/v1/memories/search", json={"query": "CANARY_REST_42", "user_id": "u-hard"}
+    )
+    assert all("CANARY_REST_42" not in r["fact"] for r in after.json()["results"])
+
+    # Bulk conversation delete requires hard=true explicitly.
+    denied = c.delete("/v1/memories", params={"user_id": "u-hard"})
+    assert denied.status_code == 400
+
+    wiped = c.delete("/v1/memories", params={"user_id": "u-hard", "hard": "true"})
+    assert wiped.status_code == 200
+    assert wiped.json()["hot_deleted"] >= 1
+    assert c.get("/v1/memories", params={"user_id": "u-hard"}).json()["results"] == []
+
+    # Other tenant is untouched.
+    kept = c.get("/v1/memories", params={"user_id": "u-keep"}).json()["results"]
+    assert any(r["fact"] == "Lives in Oslo." for r in kept)
