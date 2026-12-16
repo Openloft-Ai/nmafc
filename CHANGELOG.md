@@ -10,6 +10,10 @@ from the git history so the release trail is continuous.
 
 ## [Unreleased]
 
+_Nothing yet._
+
+## [0.4.0] — 2026-12-16
+
 ### Added
 
 - **Physical hard erasure (`erase_entity`, `erase_record`, `erase_conversation`,
@@ -223,6 +227,7 @@ Initial internal version. Never published to PyPI.
 - `examples/custom_provider.py` calls `from_providers`, which exists only on the
   sync class.
 
-[Unreleased]: https://github.com/blok-hamster/nmafc/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/blok-hamster/nmafc/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/blok-hamster/nmafc/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/blok-hamster/nmafc/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/blok-hamster/nmafc/compare/v0.2.0...v0.2.1
