@@ -10,7 +10,24 @@ from the git history so the release trail is continuous.
 
 ## [Unreleased]
 
-_Nothing yet._
+### Changed
+
+- **Extraction gate (`NMAFC_EXTRACTION_GATE=1`) no longer loses or hides queued
+  turns.** They are written to Cold ROM (a new `pending_turns` table, SQLite and
+  PostgreSQL) and picked up after a restart, also when the gate is turned off.
+  `recall()` and `process_turn()` quote them after the stored facts, with no
+  model call, until they are extracted.
+- A queued turn keeps the assistant message it replies to, and an answer such as
+  "yes" is judged with its question instead of being skipped as chatter.
+- A turn over 2,000 characters is extracted at once, and a queue over 6,000
+  characters flushes, so one flush is never too much for one call.
+- When the flush that a `remember()` triggers fails, that turn is not left queued,
+  so a caller that retries does not store it twice.
+- `erase_entity()` and `forget_entity()` extract queued turns first, so that a
+  queued turn cannot bring the entity back.
+- MCP `memory_remember` replies carry `queued`.
+
+The gate is still off by default.
 
 ## [0.4.1] — 2026-12-16
 

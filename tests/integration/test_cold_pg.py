@@ -157,3 +157,26 @@ class TestHardErasure:
         assert deleted == 1
         assert cold.count_total() == 0
         assert cold.max_turn() == 0
+
+
+class TestPendingTurns:
+    def test_kept_in_order_and_deleted_one_by_one(self, cold: PostgresColdStorage) -> None:
+        first, second = cold.add_pending_turn("one"), cold.add_pending_turn("two")
+        assert first is not None and second is not None
+        assert cold.pending_turns() == [(first, "one"), (second, "two")]
+        cold.delete_pending_turns([first])
+        assert cold.pending_turns() == [(second, "two")]
+        cold.delete_pending_turns([])
+        cold.erase_conversation()
+        assert cold.pending_turns() == []
+
+    def test_scoped_to_conversation(self, cold: PostgresColdStorage) -> None:
+        row = cold.add_pending_turn("mine")
+        assert row is not None
+        other = PostgresColdStorage(PG_DSN, agent_id=AGENT_ID, conversation_id="other")
+        try:
+            assert other.pending_turns() == []
+            other.delete_pending_turns([row])
+        finally:
+            other.close()
+        assert cold.pending_turns() == [(row, "mine")]

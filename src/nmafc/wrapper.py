@@ -15,7 +15,15 @@ from nmafc.engine.pruning import (
     prune_cycle,
 )
 from nmafc.integration.base import EmbeddingProvider, LLMProvider
-from nmafc.integration.extraction_gate import TurnQueue, Verdict, batch_text, classify_turn
+from nmafc.integration.extraction_gate import (
+    MAX_TURN_CHARS,
+    QueuedTurn,
+    TurnQueue,
+    Verdict,
+    batch_text,
+    classify_turn,
+    with_question,
+)
 from nmafc.integration.extractor import StateExtractor
 from nmafc.integration.query_router import QueryRouter
 from nmafc.schemas.events import MemoryEvent
@@ -175,6 +183,12 @@ class NeuromorphicMemory:
         )
         gate_batch = int(os.environ.get("NMAFC_EXTRACTION_GATE_BATCH", "8") or 8)
         self._pending_extractions = TurnQueue(cap=gate_batch)
+        # Being extracted right now: out of the queue, not yet facts.
+        self._extracting: list[QueuedTurn] = []
+        # What an earlier process queued and never extracted. Read with the gate
+        # off too, so that turning it off leaves nothing behind.
+        for row_id, text in self._cold.pending_turns():
+            self._pending_extractions.add(text, None, row_id)
 
         # Resume the turn clock where the last session left it. Cold ROM is
         # append-only and the turn counter lives only in memory, so without this
@@ -310,7 +324,7 @@ class NeuromorphicMemory:
         # source block keeps the N lines of each turn that best match the cue,
         # and without the cue that choice is made from the retrieved facts
         # alone -- which is to say, blind to what was actually asked.
-        memory_context = self._router.format_context(retrieved, user_msg)
+        memory_context = self._with_pending(self._router.format_context(retrieved, user_msg))
 
         response_text, payload = await self._extractor.extract(
             user_msg=user_msg,
@@ -389,6 +403,10 @@ class NeuromorphicMemory:
             query, at_turn, top_k=top_k,
         )
         context = self._router.format_context(records, query)
+        # What was said since the last flush is newer than any stored fact, so
+        # it belongs in every recall except one that asks about the past.
+        if at_turn >= self._current_turn:
+            context = self._with_pending(context)
 
         hits = [
             MemoryHit(
@@ -412,6 +430,15 @@ class NeuromorphicMemory:
             agent_id=agent,
             conversation_id=conv,
         )
+
+    def _with_pending(self, context: str) -> str:
+        """`context` followed by the turns still waiting to be extracted."""
+        texts = [turn[0] for turn in self._extracting] + self._pending_extractions.texts()
+        if not texts:
+            return context
+        said = "\n".join(f"- {text}" for text in texts)
+        block = f"Said most recently, newer than the facts above:\n{said}"
+        return f"{context}\n\n{block}" if context else block
 
     def _split_transcript(
         self, messages: list[dict[str, Any]]
@@ -467,26 +494,46 @@ class NeuromorphicMemory:
         # greedy argument. The gate is off by default and everything from
         # here down is byte-identical to the ungated path when it is.
         if self._extraction_gate_on:
-            verdict = classify_turn(user_msg)
+            previous = ""
+            if history and history[-1].get("role") == "assistant":
+                previous = str(history[-1].get("content") or "")
+            verdict = classify_turn(user_msg, previous)
             if verdict is Verdict.SKIP:
                 return RememberResult(
                     turn=self._current_turn,
                     agent_id=agent,
                     conversation_id=conv,
                 )
-            if verdict is Verdict.PASS and occurred_at is None:
+            if (
+                verdict is Verdict.PASS
+                and occurred_at is None
+                and len(user_msg) <= MAX_TURN_CHARS
+            ):
                 # Queue only turns with no explicit date: occurred_at is
                 # stamped when the batch is ingested, so a dated turn queued
                 # now would be filed under the flush's date, not its own.
-                if self._pending_extractions.add(user_msg, None):
-                    await self.flush_pending_extraction()
+                text = with_question(user_msg, previous)
+                turn: QueuedTurn = (text, None, self._cold.add_pending_turn(text))
+                if self._pending_extractions.add(*turn):
+                    try:
+                        await self.flush_pending_extraction()
+                    except BaseException:
+                        # The caller is told this save failed and will send it
+                        # again, so it must not stay queued as well.
+                        self._pending_extractions.remove(turn)
+                        if turn[2] is not None:
+                            self._cold.delete_pending_turns([turn[2]])
+                        raise
                 return RememberResult(
                     turn=self._current_turn,
                     agent_id=agent,
                     conversation_id=conv,
                     queued=True,
                 )
-            # CRITICAL, or a dated PASS turn: extract now.
+            # CRITICAL, long, or a dated PASS turn: extract now.
+        elif self._pending_extractions:
+            # Left over from when the gate was on.
+            await self.flush_pending_extraction()
 
         # Retrieve read-only: what a past turn said must not reinforce the
         # records already there before it is even stored.
@@ -559,19 +606,29 @@ class NeuromorphicMemory:
             agent_id=self._config.storage.agent_id,
             conversation_id=self._config.storage.conversation_id,
         )
-        if not self._extraction_gate_on or not self._pending_extractions:
+        if not self._pending_extractions:
             return result
 
         batch = self._pending_extractions.drain()
+        # Another process on the same store may have extracted some of these.
+        waiting = {row_id for row_id, _ in self._cold.pending_turns()}
+        batch = [turn for turn in batch if turn[2] is None or turn[2] in waiting]
+        if not batch:
+            return result
+        self._extracting = self._extracting + batch
         try:
             result = await self._remember_batch(batch)
-        except Exception:
+        except BaseException:
+            # Cancelled counts too: a caller that gave up has not saved them.
             self._pending_extractions.restore(batch)
             raise
+        finally:
+            self._extracting = [turn for turn in self._extracting if turn not in batch]
+        self._cold.delete_pending_turns([turn[2] for turn in batch if turn[2] is not None])
         return result
 
     async def _remember_batch(
-        self, batch: list[tuple[str, str | None]],
+        self, batch: list[QueuedTurn],
     ) -> RememberResult:
         """Run the ungated ingest flow over a rendered batch of queued turns.
 
@@ -581,7 +638,7 @@ class NeuromorphicMemory:
         agent, conv = self._config.storage.agent_id, self._config.storage.conversation_id
         user_msg = batch_text(batch)
         occurred_at = next(
-            (when for _, when in batch if when), None
+            (when for _, when, _ in batch if when), None
         )
 
         records, _ = await self._router.retrieve_readonly(
@@ -648,6 +705,8 @@ class NeuromorphicMemory:
         many active records were invalidated (0 when nothing active matched).
         """
         self._resolve_tenant(agent_id, conversation_id)
+        # A queued turn may be about this entity, and would bring it back later.
+        await self.flush_pending_extraction()
         active = [r for r in self._hot.get_by_entity(entity_name) if r.invalid_at is None]
         cold_active = self._cold.get_events_for_entity(entity_name)
         if not active and not cold_active:
@@ -746,6 +805,8 @@ class NeuromorphicMemory:
         reopening the store never rewinds `current_turn`.
         """
         agent, conv = self._resolve_tenant(agent_id, conversation_id)
+        # A queued turn may be about this entity, and would bring it back later.
+        await self.flush_pending_extraction()
         if self._current_turn > 0:
             self._cold.record_max_turn(self._current_turn)
 
@@ -1188,7 +1249,7 @@ class NeuromorphicMemory:
         # caller with no running loop gets one asyncio.run, and a failure is
         # reported, never allowed to block the stores from closing.
         self._router.flush_reinforcements()
-        if self._extraction_gate_on and self._pending_extractions:
+        if self._pending_extractions:
             import warnings
 
             try:
@@ -1197,7 +1258,9 @@ class NeuromorphicMemory:
                     has_running_loop = True
                 except RuntimeError:
                     has_running_loop = False
-                if has_running_loop:
+                if has_running_loop and self._cold.pending_turns():
+                    pass  # They are in Cold ROM, and the next open picks them up.
+                elif has_running_loop:
                     warnings.warn(
                         "Extraction queue still holds pending turns at close(); "
                         "call await flush_pending_extraction() before closing "

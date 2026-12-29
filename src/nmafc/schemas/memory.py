@@ -163,7 +163,8 @@ class RememberResult(BaseModel):
     `queued` is True when the extraction gate (NMAFC_EXTRACTION_GATE) parked
     the turn for the session-end batch instead of extracting it now: the
     turn cost no LLM call and consumed no turn number, and its facts land
-    whenever flush_pending_extraction() runs.
+    whenever flush_pending_extraction() runs. Until then it is kept in Cold ROM
+    and recall() quotes it.
     """
 
     turn: int

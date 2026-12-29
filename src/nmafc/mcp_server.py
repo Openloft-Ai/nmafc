@@ -289,6 +289,7 @@ def _build_remember_response(result: RememberResult) -> dict[str, Any]:
         "updates_ingested": result.updates_ingested,
         "overrides_suppressed": result.overrides_suppressed,
         "consolidated": result.consolidated,
+        "queued": result.queued,
     }
 
 
