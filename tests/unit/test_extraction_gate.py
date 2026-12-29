@@ -5,6 +5,7 @@ Cost contract under test:
   - CRITICAL turns extract per-turn, exactly like the ungated path.
   - PASS turns queue; ONE batched call at flush; the cap force-flushes;
     close() flushes best-effort.
+  - Queued turns survive a restart, and recall() quotes them.
   - Greedy: unsure text PASSES; a false SKIP must be impossible for text
     with digits, length, or any word outside the closed chatter list.
 Gate off (default): remember() is byte-identical to the ungated path.
@@ -349,5 +350,159 @@ def test_dated_pass_turn_extracts_now(config):
         assert llm.call_count == 1
         assert result.queued is False
         assert result.updates_ingested == 1
+    finally:
+        mem.close()
+
+
+# --- nothing waits unseen or unsaved ---
+
+
+def _say(mem: NeuromorphicMemory, *messages: tuple[str, str]):
+    return asyncio.run(mem.remember([{"role": r, "content": c} for r, c in messages]))
+
+
+def test_an_answer_is_judged_with_its_question():
+    assert classify_turn("yes", "Do you live in York?") is Verdict.PASS
+    assert classify_turn("Yes.", "Are you allergic to nuts?") is Verdict.CRITICAL
+    assert classify_turn("thanks", "Anything else?") is Verdict.SKIP
+    assert classify_turn("yes", "Your parcel has left.") is Verdict.SKIP
+
+
+def test_a_queued_answer_keeps_its_question(config):
+    llm = MockLLMProvider()
+    mem = _memory(config, llm, gate=True)
+    try:
+        _say(mem, ("assistant", "Where do you live?"), ("user", "York, near the station"))
+        asyncio.run(mem.flush_pending_extraction())
+        assert llm.seen_user_msgs == ["Assistant: Where do you live?\nUser: York, near the station"]
+    finally:
+        mem.close()
+
+
+def test_recall_quotes_what_is_queued_without_a_call(config):
+    llm = MockLLMProvider()
+    llm.add_response("", [_fact("Sister is Amy", "sister")])
+    mem = _memory(config, llm, gate=True)
+    try:
+        _say(mem, ("user", "My sister Amy called"))
+        assert "My sister Amy called" in asyncio.run(mem.recall("Who called?")).context
+        assert llm.call_count == 0
+        asyncio.run(mem.flush_pending_extraction())
+        context = asyncio.run(mem.recall("Who called?")).context
+        assert "Said most recently" not in context
+        assert "Sister is Amy" in context
+    finally:
+        mem.close()
+
+
+def test_recall_still_sees_a_batch_while_it_is_being_extracted(config):
+    seen: list[str] = []
+
+    class Slow(MockLLMProvider):
+        async def chat_with_extraction(self, messages, system_prompt):
+            seen.append((await mem.recall("Who called?")).context)
+            return await super().chat_with_extraction(messages, system_prompt)
+
+    mem = _memory(config, Slow(), gate=True)
+    try:
+        _say(mem, ("user", "My sister Amy called"))
+        asyncio.run(mem.flush_pending_extraction())
+        assert "My sister Amy called" in seen[0]
+        assert mem._extracting == []
+    finally:
+        mem.close()
+
+
+@pytest.mark.parametrize("gate", [True, False])
+def test_queued_turns_survive_a_crash(config, gate):
+    crashed = _memory(config, MockLLMProvider(), gate=True)
+    _say(crashed, ("user", "My sister Amy called"))
+    crashed._cold.close()  # no close(): the process just went away
+
+    llm = MockLLMProvider()
+    llm.add_response("", [_fact("Sister is Amy", "sister")])
+    mem = _memory(config, llm, gate=gate)
+    try:
+        assert "My sister Amy called" in asyncio.run(mem.recall("Who called?")).context
+        assert asyncio.run(mem.flush_pending_extraction()).updates_ingested == 1
+        assert mem._cold.pending_turns() == []
+    finally:
+        mem.close()
+
+
+def test_async_close_keeps_the_queue_and_says_nothing(config, recwarn):
+    async def run() -> None:
+        mem = _memory(config, MockLLMProvider(), gate=True)
+        await mem.remember([{"role": "user", "content": "My sister Amy called"}])
+        mem.close()
+
+    asyncio.run(run())
+    assert not [w for w in recwarn if "pending turns" in str(w.message)]
+    mem = _memory(config, MockLLMProvider(), gate=True)
+    assert len(mem._pending_extractions) == 1
+    mem.close()
+
+
+def test_two_processes_do_not_extract_the_same_turn_twice(config):
+    first, llm = _memory(config, MockLLMProvider(), gate=True), MockLLMProvider()
+    _say(first, ("user", "My sister Amy called"))
+    second = _memory(config, llm, gate=True)
+    try:
+        asyncio.run(first.flush_pending_extraction())
+        asyncio.run(second.flush_pending_extraction())
+        assert llm.call_count == 0
+    finally:
+        first.close()
+        second.close()
+
+
+def test_a_save_that_fails_is_not_queued_as_well(config):
+    class Down(MockLLMProvider):
+        async def chat_with_extraction(self, messages, system_prompt):
+            raise RuntimeError("provider down")
+
+    mem = _memory(config, Down(), gate=True, batch=2)
+    _say(mem, ("user", "first passing turn"))
+    with pytest.raises(RuntimeError):
+        _say(mem, ("user", "second passing turn"))
+    assert mem._pending_extractions.texts() == ["first passing turn"]
+    assert [text for _, text in mem._cold.pending_turns()] == ["first passing turn"]
+    mem._cold.close()
+
+
+def test_length_bounds_a_flush(config):
+    llm = MockLLMProvider()
+    mem = _memory(config, llm, gate=True)
+    try:
+        _say(mem, ("user", "word " * 500))  # over the limit for one turn
+        assert llm.call_count == 1
+        for _ in range(4):
+            _say(mem, ("user", "word " * 390))  # four of these fill the queue
+        assert llm.call_count == 2
+        assert len(mem._pending_extractions) == 0
+    finally:
+        mem.close()
+
+
+def test_erasing_a_thing_erases_what_was_queued_about_it(config):
+    llm = MockLLMProvider()
+    llm.add_response("", [_fact("Sister is Amy", "sister")])
+    mem = _memory(config, llm, gate=True)
+    try:
+        _say(mem, ("user", "My sister Amy called"))
+        assert asyncio.run(mem.erase_entity("sister")).hot_deleted == 1
+        assert "Amy" not in asyncio.run(mem.recall("Who called?")).context
+        assert mem._cold.pending_turns() == []
+    finally:
+        mem.close()
+
+
+def test_erasing_a_conversation_erases_its_queue(config):
+    mem = _memory(config, MockLLMProvider(), gate=True)
+    try:
+        _say(mem, ("user", "My sister Amy called"))
+        asyncio.run(mem.erase_conversation())
+        assert mem._cold.pending_turns() == []
+        assert "Amy" not in asyncio.run(mem.recall("Who called?")).context
     finally:
         mem.close()

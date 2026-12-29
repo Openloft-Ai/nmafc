@@ -66,6 +66,18 @@ class ColdStorageBase(ABC):
     def all_turn_text(self) -> dict[int, str]:
         return {}
 
+    # Turns the extraction gate is holding back, kept so that a restart does not
+    # lose them. On the same terms: a backend that keeps none returns None, and
+    # the queue lives in memory only.
+    def add_pending_turn(self, text: str) -> int | None:
+        return None
+
+    def pending_turns(self) -> list[tuple[int, str]]:
+        return []
+
+    def delete_pending_turns(self, ids: list[int]) -> None:
+        return None
+
     # Supersession, on the same terms. A backend that does not record it keeps
     # the old behaviour: Hot RAM drops the superseded fact and the archive goes
     # on returning it, so the fact is demoted rather than withdrawn.

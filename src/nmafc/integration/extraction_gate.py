@@ -31,10 +31,18 @@ text passes no matter how chatter-shaped it looks.
 Trade-off, documented rather than hidden: facts from one flush stamp a
 single turn (the flush turn), so within-batch ordering lives in the fact
 text and the session date, not in turn numbers. Callers that need per-turn
-stamps keep the gate off -- the default, byte-identical to the ungated
-remember path. The queue cap (NMAFC_EXTRACTION_GATE_BATCH, default 8) also
-bounds how much a caller that never flushes can lose: the cap forces a
-flush, and close() warns rather than dropping silently.
+stamps keep the gate off -- the default, identical to the ungated remember
+path.
+
+Nothing waits unseen or unsaved. Queued turns are written to Cold ROM as they
+arrive, so a restart picks them up again, and recall() quotes them word for
+word after the stored facts, so what was just said can be answered before it
+is extracted. Quoting, rather than flushing, is deliberate: most callers
+recall before every reply, and a flush there would be one call per turn again.
+
+The queue is bounded twice: by turns (NMAFC_EXTRACTION_GATE_BATCH, default 8)
+and by length, so that one flush is never too much for one call. A turn that is
+long by itself is extracted at once.
 
 Cost: a gated session pays one extraction call per critical turn plus one
 per flush, against one per turn ungated. Latency: the critical path is
@@ -45,9 +53,23 @@ unchanged, zero.
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from enum import Enum
+from typing import Any
 
-__all__ = ["TurnQueue", "Verdict", "batch_text", "classify_turn"]
+__all__ = ["MAX_TURN_CHARS", "TurnQueue", "Verdict", "batch_text", "classify_turn", "with_question"]
+
+# A turn longer than this is worth a call of its own.
+MAX_TURN_CHARS = 2_000
+# A queue holding this much flushes, however few turns it is. It also bounds
+# what recall() quotes, to about 1,500 tokens.
+MAX_QUEUE_CHARS = 6_000
+# How much of the assistant message before a turn is kept with it.
+_MAX_QUESTION_CHARS = 500
+
+
+# (text, occurred_at, row id in Cold ROM)
+QueuedTurn = tuple[str, "str | None", "int | None"]
 
 
 class Verdict(str, Enum):
@@ -174,17 +196,27 @@ _MAX_SKIP_WORDS = 3
 
 _WORD_RE = re.compile(r"[a-z']+")
 
+# Chatter by themselves, but facts when they answer a question.
+_ANSWER_WORDS = frozenset(
+    "yes yeah yep yup no nope nah sure fine right true agreed ditto same ok okay okey".split()
+)
 
-def classify_turn(text: str) -> Verdict:
+
+def classify_turn(text: str, previous: str = "") -> Verdict:
     """Heuristic verdict for one user turn. Pure, no LLM, no I/O.
+
+    `previous` is the assistant message the turn replies to, if any. "Yes" is
+    chatter on its own and a fact after "Are you allergic to nuts?", so an
+    answer is judged with its question.
 
     Order matters: critical markers win over everything, then the narrow
     SKIP test, then PASS. See the module docstring for why the asymmetry
     (broad critical, narrow skip) is the greedy direction.
     """
-    for pattern in _CRITICAL_PATTERNS:
-        if pattern.search(text):
-            return Verdict.CRITICAL
+    if _is_critical(text):
+        return Verdict.CRITICAL
+    if "?" in previous and _ANSWER_WORDS & set(_WORD_RE.findall(text.lower())):
+        return Verdict.CRITICAL if _is_critical(previous) else Verdict.PASS
 
     stripped = text.strip()
     if len(stripped) > _MAX_SKIP_CHARS:
@@ -207,10 +239,24 @@ def classify_turn(text: str) -> Verdict:
     return Verdict.PASS
 
 
+def _is_critical(text: str) -> bool:
+    return any(pattern.search(text) for pattern in _CRITICAL_PATTERNS)
+
+
+def with_question(text: str, previous: str) -> str:
+    """A turn with the assistant message it replies to, which may be the only
+    thing that says what "York" or "the second one" means."""
+    previous = previous.strip()
+    if not previous:
+        return text
+    return f"Assistant: {previous[-_MAX_QUESTION_CHARS:]}\nUser: {text}"
+
+
 class TurnQueue:
     """Ordered buffer of ungated turns awaiting one session-end extraction.
 
-    `add` returns whether the caller should flush now (the cap was hit).
+    `add` returns whether the caller should flush now (a cap was hit).
+    `row_id` is the turn's row in Cold ROM, for backends that keep one.
     `drain` empties the queue and returns its contents; `restore` puts a
     drained batch back after a failed extraction, which makes a flush
     at-least-once: a crash mid-ingest may re-extract the batch later, which
@@ -220,29 +266,39 @@ class TurnQueue:
 
     def __init__(self, cap: int = 8) -> None:
         self.cap = max(1, cap)
-        self._turns: list[tuple[str, str | None]] = []
+        self._turns: list[QueuedTurn] = []
 
-    def add(self, user_msg: str, occurred_at: str | None) -> bool:
-        self._turns.append((user_msg, occurred_at))
-        return len(self._turns) >= self.cap
+    def add(self, user_msg: str, occurred_at: str | None, row_id: int | None = None) -> bool:
+        self._turns.append((user_msg, occurred_at, row_id))
+        return (
+            len(self._turns) >= self.cap
+            or sum(len(turn[0]) for turn in self._turns) >= MAX_QUEUE_CHARS
+        )
 
-    def drain(self) -> list[tuple[str, str | None]]:
+    def drain(self) -> list[QueuedTurn]:
         turns = self._turns
         self._turns = []
         return turns
 
-    def restore(self, turns: list[tuple[str, str | None]]) -> None:
+    def restore(self, turns: list[QueuedTurn]) -> None:
         self._turns = list(turns) + self._turns
+
+    def remove(self, turn: QueuedTurn) -> None:
+        if turn in self._turns:
+            self._turns.remove(turn)
+
+    def texts(self) -> list[str]:
+        return [turn[0] for turn in self._turns]
 
     def __len__(self) -> int:
         return len(self._turns)
 
 
-def batch_text(turns: list[tuple[str, str | None]]) -> str:
+def batch_text(turns: Sequence[tuple[Any, ...]]) -> str:
     """Render a queued batch as the single user message the extractor sees.
 
     Blank-line join, no framing: the extraction prompt already handles a
     message touching several topics, and invented scaffolding ("these are
     queued turns...") would be text the extractor might mistake for content.
     """
-    return "\n\n".join(text for text, _ in turns)
+    return "\n\n".join(text for text, *_ in turns)

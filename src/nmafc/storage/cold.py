@@ -157,6 +157,14 @@ class ColdStorage(ColdStorageBase):
                 PRIMARY KEY (agent_id, conversation_id)
             );
 
+            -- Turns said but not extracted yet (see integration/extraction_gate).
+            CREATE TABLE IF NOT EXISTS pending_turns (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent_id TEXT NOT NULL DEFAULT 'default',
+                conversation_id TEXT NOT NULL DEFAULT 'default',
+                text TEXT NOT NULL
+            );
+
             CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts
                 USING fts5(entity_name, fact_content, content=memory_event_log, content_rowid=id);
 
@@ -242,6 +250,29 @@ class ColdStorage(ColdStorageBase):
         if turn <= 0:
             return
         self._bump_turn_clock(turn)
+        self._conn.commit()
+
+    def add_pending_turn(self, text: str) -> int | None:
+        cursor = self._conn.execute(
+            "INSERT INTO pending_turns (agent_id, conversation_id, text) VALUES (?, ?, ?)",
+            (self._agent_id, self._conversation_id, text),
+        )
+        self._conn.commit()
+        return cursor.lastrowid
+
+    def pending_turns(self) -> list[tuple[int, str]]:
+        rows = self._conn.execute(
+            "SELECT id, text FROM pending_turns "
+            "WHERE agent_id = ? AND conversation_id = ? ORDER BY id",
+            (self._agent_id, self._conversation_id),
+        ).fetchall()
+        return [(row["id"], row["text"]) for row in rows]
+
+    def delete_pending_turns(self, ids: list[int]) -> None:
+        self._conn.executemany(
+            "DELETE FROM pending_turns WHERE id = ? AND agent_id = ? AND conversation_id = ?",
+            [(i, self._agent_id, self._conversation_id) for i in ids],
+        )
         self._conn.commit()
 
     def record_turn_timestamp(self, turn: int, occurred_at: str) -> None:
@@ -637,6 +668,10 @@ class ColdStorage(ColdStorageBase):
         )
         self._conn.execute(
             "DELETE FROM turn_clock WHERE agent_id = ? AND conversation_id = ?",
+            scope,
+        )
+        self._conn.execute(
+            "DELETE FROM pending_turns WHERE agent_id = ? AND conversation_id = ?",
             scope,
         )
         self._conn.commit()

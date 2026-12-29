@@ -76,6 +76,16 @@ class PostgresColdStorage(ColdStorageBase):
                     max_turn INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (agent_id, conversation_id)
                 );
+
+                CREATE TABLE IF NOT EXISTS pending_turns (
+                    id SERIAL PRIMARY KEY,
+                    agent_id TEXT NOT NULL DEFAULT 'default',
+                    conversation_id TEXT NOT NULL DEFAULT 'default',
+                    text TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_pending_turns_scope
+                    ON pending_turns(agent_id, conversation_id);
             """)
         self._conn.commit()
 
@@ -95,6 +105,37 @@ class PostgresColdStorage(ColdStorageBase):
             return
         with self._conn.cursor() as cur:
             self._bump_turn_clock_cur(cur, turn)
+        self._conn.commit()
+
+    def add_pending_turn(self, text: str) -> int | None:
+        with self._conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO pending_turns (agent_id, conversation_id, text) "
+                "VALUES (%s, %s, %s) RETURNING id",
+                (self._agent_id, self._conversation_id, text),
+            )
+            row = cur.fetchone()
+        self._conn.commit()
+        return int(row[0]) if row else None
+
+    def pending_turns(self) -> list[tuple[int, str]]:
+        with self._conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, text FROM pending_turns "
+                "WHERE agent_id = %s AND conversation_id = %s ORDER BY id",
+                (self._agent_id, self._conversation_id),
+            )
+            rows = cur.fetchall()
+        self._conn.commit()
+        return [(int(row[0]), str(row[1])) for row in rows]
+
+    def delete_pending_turns(self, ids: list[int]) -> None:
+        with self._conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM pending_turns "
+                "WHERE id = ANY(%s) AND agent_id = %s AND conversation_id = %s",
+                (ids, self._agent_id, self._conversation_id),
+            )
         self._conn.commit()
 
     def append_event(
@@ -278,6 +319,10 @@ class PostgresColdStorage(ColdStorageBase):
             deleted = cur.rowcount
             cur.execute(
                 "DELETE FROM turn_clock WHERE agent_id = %s AND conversation_id = %s",
+                (self._agent_id, self._conversation_id),
+            )
+            cur.execute(
+                "DELETE FROM pending_turns WHERE agent_id = %s AND conversation_id = %s",
                 (self._agent_id, self._conversation_id),
             )
         self._conn.commit()
