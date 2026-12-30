@@ -52,7 +52,7 @@ import asyncio
 from collections import Counter, defaultdict
 
 from nmafc.integration.base import LLMProvider
-from nmafc.integration.extractor import StateExtractor
+from nmafc.integration.extractor import StateExtractor, memories_section
 from nmafc.schemas.memory import MemoryStateUpdate, MemoryType, UnifiedMemoryPayload
 
 _TYPE_RANK = {
@@ -95,7 +95,7 @@ class GatedExtractor(StateExtractor):
                 "nothing else."
             )
         if memory_context:
-            system += f"\n\n## Currently Active Memories:\n{memory_context}"
+            system += memories_section(memory_context)
 
         if self._k == 1:
             response_text, updates = await self._provider.chat_with_extraction(

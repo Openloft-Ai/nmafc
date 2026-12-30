@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import re
 from pathlib import Path
@@ -58,6 +59,11 @@ def sanitize_entity_name(name: str) -> str:
 def _name_parts(name: str) -> frozenset[str]:
     """Tokenise an entity name into underscore-separated parts for overlap matching."""
     return frozenset(p for p in name.lower().split("_") if p)
+
+
+def _cosine(a: list[float], b: list[float]) -> float:
+    size = math.hypot(*a) * math.hypot(*b)
+    return sum(x * y for x, y in zip(a, b)) / size if size else 0.0
 
 
 class NeuromorphicMemory:
@@ -242,13 +248,20 @@ class NeuromorphicMemory:
     def current_turn(self) -> int:
         return self._current_turn
 
-    def _resolve_entity_name(self, entity_name: str) -> str | None:
+    def _resolve_entity_name(
+        self, entity_name: str, taken: frozenset[str] | set[str] = frozenset(),
+    ) -> str | None:
         """Resolve a new entity name against existing Hot RAM entities.
 
         If a stored entity's name token-overlaps with the new name at >= 0.7,
         return the stored canonical name. Otherwise return None.
         Threshold is higher than link matching (0.5) because merging entities
         is more consequential than resolving a link.
+
+        `taken` holds lower-cased names another fact in the same save is stored
+        under. Similar names for two facts written side by side
+        ('kitchen_budget', 'kitchen_tiles_budget') mean two facts, and merging
+        them would mark one as replaced by the other.
         """
         if not entity_name:
             return None
@@ -264,6 +277,8 @@ class NeuromorphicMemory:
             candidate = rec.entity_name
             if candidate.lower() == entity_name.lower():
                 return candidate
+            if candidate.lower() in taken:
+                continue
             candidate_parts = _name_parts(candidate)
             shared = len(wanted & candidate_parts)
             if not shared:
@@ -310,7 +325,7 @@ class NeuromorphicMemory:
         # source block keeps the N lines of each turn that best match the cue,
         # and without the cue that choice is made from the retrieved facts
         # alone -- which is to say, blind to what was actually asked.
-        memory_context = self._router.format_context(retrieved, user_msg)
+        memory_context = self._router.format_context(retrieved, user_msg, show_names=True)
 
         response_text, payload = await self._extractor.extract(
             user_msg=user_msg,
@@ -493,7 +508,9 @@ class NeuromorphicMemory:
         records, _ = await self._router.retrieve_readonly(
             user_msg, self._current_turn + 1,
         )
-        memory_context = self._router.format_context(records, user_msg)
+        memory_context = self._router.format_context(
+            records, user_msg, show_names=True, show_source=False,
+        )
 
         _, payload = await self._extractor.extract(
             user_msg=user_msg,
@@ -587,7 +604,9 @@ class NeuromorphicMemory:
         records, _ = await self._router.retrieve_readonly(
             user_msg, self._current_turn + 1,
         )
-        memory_context = self._router.format_context(records, user_msg)
+        memory_context = self._router.format_context(
+            records, user_msg, show_names=True, show_source=False,
+        )
 
         _, payload = await self._extractor.extract(
             user_msg=user_msg,
@@ -926,6 +945,23 @@ class NeuromorphicMemory:
         if callable(recorder):
             recorder(self._current_turn, text)
 
+    async def _replaces_same_fact(
+        self, update: MemoryStateUpdate, embedding: list[float],
+    ) -> bool:
+        """Whether an explicit override names a fact about the same thing.
+
+        See `override_min_similarity`. Always true when that is off, when the
+        update keeps the old fact's name, or when the name matches nothing.
+        """
+        floor = self._decay_config.override_min_similarity
+        if not floor or update.overrides_entity in (None, update.entity_name):
+            return True
+        old = self._hot.get_by_entity(update.overrides_entity)
+        if not old:
+            return True
+        vectors = await self._embedder.embed([r.fact_content for r in old])
+        return max(_cosine(embedding, v) for v in vectors) >= floor
+
     async def _process_updates(self, payload: UnifiedMemoryPayload) -> int:
         """Process extracted memory updates: log, suppress overrides, upsert.
 
@@ -972,20 +1008,26 @@ class NeuromorphicMemory:
             known_entities = [r.entity_name for r in self._hot.get_all()]
             known_entities += [u.entity_name for u in updates]
 
-        for update, embedding in zip(updates, embeddings):
+        for update in updates:
             update.entity_name = sanitize_entity_name(update.entity_name)
+        taken = {u.entity_name.lower() for u in updates}
+
+        for update, embedding in zip(updates, embeddings):
             # Resolve the new entity name against existing entities so facts
             # about the same concept merge into one node instead of spawning
             # duplicate orphans. When a match is found, adopt the canonical
             # name and point overrides_entity at the old name so prior records
             # under it get superseded.
-            resolved = self._resolve_entity_name(update.entity_name)
+            resolved = self._resolve_entity_name(update.entity_name, taken)
             if resolved is not None and resolved != update.entity_name:
                 if update.overrides_entity is None:
                     update.overrides_entity = update.entity_name
                 update.entity_name = resolved
+                taken.add(resolved.lower())
             if update.overrides_entity:
                 update.overrides_entity = sanitize_entity_name(update.overrides_entity)
+                if not await self._replaces_same_fact(update, embedding):
+                    update.overrides_entity = None
             update.related_entities = [sanitize_entity_name(r) for r in update.related_entities]
 
             # The archive gets the same vector Hot RAM is about to store, which
