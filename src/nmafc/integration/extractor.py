@@ -154,6 +154,19 @@ def default_extraction_prompt() -> str:
     )
 
 
+def memories_section(memory_context: str) -> str:
+    """The stored facts, as the extractor's prompt shows them."""
+    return (
+        "\n\n## Currently Active Memories:\n"
+        "The name in brackets before a fact is its entity name. When a listed "
+        "fact changes, save the new value under that exact name and leave "
+        "`overrides_entity` out: the old value is replaced. Anything else is a "
+        "new fact with a name of its own, and replaces nothing. The names are "
+        "for `update_memory` only: never show them to the user.\n"
+        f"{memory_context}"
+    )
+
+
 class StateExtractor:
     """Orchestrates LLM calls to simultaneously generate responses and extract memory updates."""
 
@@ -198,7 +211,7 @@ class StateExtractor:
                 "nothing else."
             )
         if memory_context:
-            system += f"\n\n## Currently Active Memories:\n{memory_context}"
+            system += memories_section(memory_context)
 
         response_text, updates = await self._provider.chat_with_extraction(
             messages=messages,

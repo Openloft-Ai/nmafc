@@ -218,6 +218,20 @@ class DecayConfig(BaseModel):
         le=1.0,
         description="Minimum token overlap for a written link name to count as naming an entity",
     )
+    # Check a written `overrides_entity` against the fact it names. Small models
+    # also set it on facts that are merely related: a worktop choice "replacing"
+    # a hob choice, one tradesman's quote another's. Such a claim is dropped
+    # when the two facts are less similar than this, and both stay valid.
+    # Updating a fact under its own name is not affected.
+    #
+    # Off by default because the right value depends on the embedding model.
+    # With bge-small-en-v1.5, 0.7 parts most real replacements from the rest.
+    override_min_similarity: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description="Cosine similarity an explicit override needs between new and old fact; 0 trusts every claim",
+    )
     # Reroute a pruned record's inbound links onto whatever it pointed at,
     # instead of leaving them to be swept up as dead pointers.
     #

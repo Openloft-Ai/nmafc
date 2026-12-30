@@ -617,7 +617,9 @@ class QueryRouter:
         return found
 
     def format_context(self, records: list[MemoryRecord],
-                       query: str | None = None) -> str:
+                       query: str | None = None, *,
+                       show_names: bool = False,
+                       show_source: bool = True) -> str:
         """Format retrieved memories using Zep-style structured fact presentation.
 
         Facts are presented as discrete items with temporal validity ranges.
@@ -635,6 +637,13 @@ class QueryRouter:
         that mentioned it, because facts are routinely stated after the event
         ("last year we drove to the coast"). Turn dates are the fallback, and
         turn numbers the fallback of last resort.
+
+        `show_names` puts each fact's entity name in front of it. The extractor
+        needs it: it is asked for the exact name of the fact it replaces, and
+        without it can only guess one. `show_source=False` leaves out the
+        conversation the facts came from. A save does without it: the old turns
+        still state values that have since changed, and the extractor stores
+        them again as if they were new.
         """
         if not records:
             return ""
@@ -655,6 +664,7 @@ class QueryRouter:
 
         lines = ["<FACTS>"] if shown else []
         for r in shown:
+            name = f"[{r.entity_name}] " if show_names else ""
             valid_from = (
                 r.valid_at_text
                 or self._date_for(r.valid_at or r.created_at_turn)
@@ -682,15 +692,15 @@ class QueryRouter:
                     if valid_to
                     else self._day(valid_from)
                 )
-                lines.append(f"{r.fact_content} ({span})")
+                lines.append(f"{name}{r.fact_content} ({span})")
             else:
                 lines.append(
-                    f"{r.fact_content} (Valid: {valid_from} - {valid_to or 'present'})"
+                    f"{name}{r.fact_content} (Valid: {valid_from} - {valid_to or 'present'})"
                 )
         if shown:
             lines.append("</FACTS>")
 
-        hydrated = self._source_turns(records, query)
+        hydrated = self._source_turns(records, query) if show_source else []
         if hydrated:
             if lines:
                 lines.append("")

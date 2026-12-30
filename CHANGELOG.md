@@ -10,7 +10,22 @@ from the git history so the release trail is continuous.
 
 ## [Unreleased]
 
-_Nothing yet._
+### Added
+
+- **`override_min_similarity` (decay config, default `0.0` = off):** drops an
+  extractor's `overrides_entity` claim when the two facts are not about the same
+  thing, so both stay valid. The right value depends on the embedding model;
+  `0.7` suits `bge-small-en-v1.5`.
+
+### Fixed
+
+- **Outdated facts staying valid beside their replacement:** the extractor is now
+  shown the entity name of each stored fact. It was asked for exact names it had
+  never seen, so most overrides pointed at nothing.
+- **Valid facts replaced by others in the same save:** similar entity names within
+  one save ('kitchen_budget', 'kitchen_reserve_budget') are no longer merged.
+- **Old values stored again as new:** a save is no longer shown the past turns
+  behind the stored facts, only the facts.
 
 ## [0.4.1] — 2026-12-16
 

@@ -383,3 +383,94 @@ def test_forget_entity_invalidates_and_hides_from_later_recall(memory, llm):
 
     again = asyncio.run(memory.forget_entity("creds"))
     assert again == 0
+
+
+# --- Replacing an outdated fact, and only that one ---
+
+def _save(memory, llm, *facts: tuple[str, str]) -> None:
+    llm.add_response("", [
+        MemoryStateUpdate(entity_name=n, fact_content=f, memory_type=MemoryType.ACTIVE_CONTEXT)
+        for n, f in facts
+    ])
+    asyncio.run(memory.remember([{"role": "user", "content": " ".join(f for _, f in facts)}]))
+
+
+def _current(memory) -> dict[str, str]:
+    return {r.entity_name: r.fact_content for r in memory._hot.get_all() if r.invalid_at is None}
+
+
+@pytest.mark.parametrize("save", [True, False])
+def test_the_extractor_is_shown_the_names_of_stored_facts(memory, llm, save) -> None:
+    _save(memory, llm, ("kitchen_budget_total", "The budget is 9,000 pounds."))
+    if save:
+        _save(memory, llm, ("kitchen_budget_total", "The budget is 8,000 pounds."))
+    else:
+        asyncio.run(memory.process_turn("The budget is 8,000 pounds."))
+    assert "[kitchen_budget_total] The budget is 9,000 pounds." in llm.seen_system_prompts[-1]
+
+
+def test_a_save_is_not_shown_old_turns_that_a_reply_is(memory, llm) -> None:
+    memory._router._config.hydrate_top_k = 5
+    said = "It is 3.2 by 2.8 metres and the budget is 9,000 pounds, all in."
+    llm.add_response("", [_fact("The budget is 9,000 pounds.", entity="kitchen_budget")])
+    asyncio.run(memory.remember([{"role": "user", "content": said}]))
+    asyncio.run(memory.process_turn("What is the budget?"))
+    assert said in llm.seen_system_prompts[-1]
+    asyncio.run(memory.remember([{"role": "user", "content": "The budget is 8,000 pounds."}]))
+    assert said not in llm.seen_system_prompts[-1]
+    assert "[kitchen_budget] The budget is 9,000 pounds." in llm.seen_system_prompts[-1]
+
+
+def test_recall_does_not_show_names(memory, llm) -> None:
+    _save(memory, llm, ("kitchen_budget_total", "The budget is 9,000 pounds."))
+    assert "kitchen_budget_total" not in asyncio.run(memory.recall("What is the budget?")).context
+
+
+def test_similar_names_in_one_save_stay_separate_facts(memory, llm) -> None:
+    facts = {
+        "tomas_kitchen_budget": "The total budget is 8,000 pounds.",
+        "tomas_kitchen_reserve_budget": "The reserve is 200 pounds.",
+        "tomas_kitchen_cabinets_budget": "The cabinets budget is 1,850 pounds.",
+    }
+    _save(memory, llm, *facts.items())
+    assert _current(memory) == facts
+
+
+def test_two_facts_in_one_save_do_not_both_take_over_a_stored_name(memory, llm) -> None:
+    _save(memory, llm, ("tomas_kitchen_budget", "The total budget is 9,000 pounds."))
+    _save(memory, llm,
+          ("tomas_kitchen_reserve_budget", "The reserve is 200 pounds."),
+          ("tomas_kitchen_cabinets_budget", "The cabinets budget is 1,850 pounds."))
+    current = _current(memory).values()
+    assert "The reserve is 200 pounds." in current
+    assert "The cabinets budget is 1,850 pounds." in current
+
+
+def test_a_similar_name_in_a_later_save_still_replaces_the_old_fact(memory, llm) -> None:
+    _save(memory, llm, ("kitchen_removal_date", "Removal is on 11 May."))
+    _save(memory, llm, ("old_kitchen_removal_date", "Removal is on 18 May."))
+    assert list(_current(memory).values()) == ["Removal is on 18 May."]
+
+
+@pytest.mark.parametrize("floor, replaced", [(0.0, True), (0.7, False)])
+def test_an_override_of_an_unrelated_fact_can_be_refused(memory, llm, floor, replaced) -> None:
+    memory._decay_config.override_min_similarity = floor
+    memory._embedder.embed = _topic_vectors
+    _save(memory, llm, ("hob_choice", "An induction hob."))
+    update = _fact("White quartz worktop.", entity="worktop", overrides_entity="hob_choice")
+    llm.add_response("", [update])
+    asyncio.run(memory.remember([{"role": "user", "content": "White quartz, please."}]))
+    assert ("hob_choice" not in _current(memory)) is replaced
+
+
+def test_an_override_of_the_same_fact_is_kept(memory, llm) -> None:
+    memory._decay_config.override_min_similarity = 0.7
+    memory._embedder.embed = _topic_vectors
+    _save(memory, llm, ("hob_choice", "An induction hob."))
+    llm.add_response("", [_fact("A gas hob.", entity="cooker", overrides_entity="hob_choice")])
+    asyncio.run(memory.remember([{"role": "user", "content": "Gas after all."}]))
+    assert _current(memory) == {"cooker": "A gas hob."}
+
+
+async def _topic_vectors(texts: list[str]) -> list[list[float]]:
+    return [[float("hob" in t), float("quartz" in t), 0.1, 0, 0, 0, 0, 0] for t in texts]
